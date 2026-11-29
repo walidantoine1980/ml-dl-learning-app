@@ -2659,6 +2659,425 @@ def _extract_technical_snapshot(sym, df, trader=None, prob_buy=None):
     }
 
 
+def _safe_last(df, col):
+    """Retourne le dernier float valide d'une colonne DataFrame ou None."""
+    if df is None or df.empty or col not in df.columns:
+        return None
+    s = pd.to_numeric(df[col], errors="coerce").dropna()
+    if s.empty:
+        return None
+    val = float(s.iloc[-1])
+    return val if np.isfinite(val) else None
+
+
+def _select_expert_chip(label, options, key):
+    """Sélecteur compact sous forme de boutons cliquables (pills si dispo, sinon radio)."""
+    if not options:
+        return None
+    if hasattr(st, "pills"):
+        chosen = st.pills(label, options, default=options[0], selection_mode="single", key=key)
+        return chosen if chosen in options else options[0]
+    return st.radio(label, options, horizontal=True, key=key)
+
+
+def _render_expert_card(title, badge_txt, badge_color, meaning_md, live_md, trading_md):
+    """Affiche une fiche pédagogique d'expert financier claire et structurée."""
+    import html as _html
+    t_esc = _html.escape(str(title))
+    b_esc = _html.escape(str(badge_txt))
+    st.markdown(
+        f"""
+        <div style="background: rgba(15, 23, 42, 0.72); border: 1px solid rgba(148, 163, 184, 0.28);
+                    border-left: 4px solid {badge_color}; border-radius: 8px; padding: 12px 16px; margin-top: 6px;">
+            <div style="display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+                <span style="font-size:1.03rem; font-weight:700; color:#f8fafc;">{t_esc}</span>
+                <span style="background:{badge_color}22; color:{badge_color}; border:1px solid {badge_color};
+                             padding:2px 10px; border-radius:999px; font-size:0.78rem; font-weight:700;">{b_esc}</span>
+            </div>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    c1, c2, c3 = st.columns(3)
+    with c1:
+        st.markdown("**📖 Signification financière**")
+        st.markdown(meaning_md)
+    with c2:
+        st.markdown("**📊 Lecture en direct**")
+        st.markdown(live_md)
+    with c3:
+        st.markdown("**🎯 Lecture Trading**")
+        st.markdown(trading_md)
+
+
+def _build_expert_hist_commentary(sym, df_plot, df_hist_full, indicator_key):
+    """Construit le commentaire financier expert pour une courbe ou un oscillateur d'une action."""
+    df_ref = df_plot if (df_plot is not None and not df_plot.empty) else df_hist_full
+    close = _safe_last(df_ref, "Close")
+    sma20 = _safe_last(df_ref, "SMA_20")
+    sma50 = _safe_last(df_ref, "SMA_50")
+    sma200 = _safe_last(df_ref, "SMA_200")
+    ema9 = _safe_last(df_ref, "EMA_9")
+    vwap = _safe_last(df_ref, "VWAP")
+    bb_up = _safe_last(df_ref, "BB_Upper")
+    bb_lo = _safe_last(df_ref, "BB_Lower")
+    bb_pct = _safe_last(df_ref, "BB_Percent")
+    bb_w = _safe_last(df_ref, "BB_Width")
+    rsi = _safe_last(df_ref, "RSI")
+    macd = _safe_last(df_ref, "MACD")
+    sig_l = _safe_last(df_ref, "Signal_Line")
+    macd_h = _safe_last(df_ref, "MACD_Hist")
+    adx = _safe_last(df_ref, "ADX")
+    di_diff = _safe_last(df_ref, "DI_Diff")
+    vol_ratio = _safe_last(df_ref, "Volume_Ratio")
+    cmf = _safe_last(df_ref, "CMF_20")
+    natr = _safe_last(df_ref, "NATR")
+    stoch = _safe_last(df_ref, "Stoch_K")
+    er10 = _safe_last(df_ref, "ER_10")
+
+    def _pct_vs(px, ref):
+        if px is None or ref is None or ref == 0:
+            return None
+        return (px / ref - 1.0) * 100.0
+
+    if indicator_key == "📌 Synthèse Globale":
+        score_bull = 0
+        notes = []
+        if close is not None and sma200 is not None:
+            d200 = _pct_vs(close, sma200)
+            if close >= sma200:
+                score_bull += 1
+                notes.append(f"Cours **+{d200:.1f}%** au-dessus de SMA 200 (tendance primaire haussière)")
+            else:
+                score_bull -= 1
+                notes.append(f"Cours **{d200:.1f}%** sous SMA 200 (tendance primaire baissière)")
+        if sma50 is not None and sma200 is not None:
+            if sma50 >= sma200:
+                score_bull += 1
+                notes.append("SMA 50 > SMA 200 (**Golden Cross** actif)")
+            else:
+                notes.append("SMA 50 < SMA 200 (**Death Cross** actif)")
+        if rsi is not None:
+            if rsi > 75:
+                score_bull -= 1
+                notes.append(f"RSI à **{rsi:.1f}** (surachat, bouclier robot >75)")
+            elif rsi < 30:
+                notes.append(f"RSI à **{rsi:.1f}** (survente, rebond technique possible)")
+            elif rsi >= 50:
+                score_bull += 1
+                notes.append(f"RSI sain à **{rsi:.1f}** (momentum positif)")
+            else:
+                notes.append(f"RSI faible à **{rsi:.1f}** (< 50)")
+        if macd_h is not None:
+            if macd_h >= 0:
+                score_bull += 1
+                notes.append(f"MACD Hist positif (**{macd_h*100:+.2f}%**)")
+            else:
+                score_bull -= 1
+                notes.append(f"MACD Hist négatif (**{macd_h*100:+.2f}%**)")
+        if adx is not None and di_diff is not None:
+            if adx >= 25 and di_diff > 0:
+                score_bull += 1
+                notes.append(f"ADX fort (**{adx:.1f}**) mené par les acheteurs (+DI > -DI)")
+            elif adx >= 25 and di_diff < 0:
+                score_bull -= 1
+                notes.append(f"ADX fort (**{adx:.1f}**) mené par les vendeurs (-DI > +DI)")
+            else:
+                notes.append(f"ADX modéré (**{adx:.1f} < 25** : marché sans tendance franche)")
+        if bb_w is not None and bb_w * 100.0 < 6.0:
+            notes.append(f"**Bollinger Squeeze** détecté (largeur {bb_w*100:.1f}% < 6% → explosion de volatilité imminente)")
+
+        if score_bull >= 2:
+            badge, col = "BIAIS HAUSSIER STRUCTURÉ", "#00ff88"
+            trading = "Configuration favorable aux achats sur repli (pullback vers SMA 20 ou EMA 9) tant que le cours reste au-dessus des supports mobiles."
+        elif score_bull <= -2:
+            badge, col = "BIAIS BAISSIER / PRUDENCE", "#ff4b4b"
+            trading = "Éviter les nouveaux achats agressifs : attendre un retour au-dessus de SMA 20/50 et un croisement haussier du MACD avant d'entrer."
+        else:
+            badge, col = "RÉGIME MIXTE / CONSOLIDATION", "#f59e0b"
+            trading = "Marché en transition ou en range : privilégier la patience, les supports bas (Bollinger basse / Donchian) et le filtre IA avant de s'exposer."
+
+        live_txt = "\n".join(f"- {n}" for n in notes) if notes else "Données insuffisantes sur la dernière séance."
+        meaning = (
+            f"Lecture croisée de la **tendance** (SMA 50/200), du **momentum** (RSI/MACD), de la **force directionnelle** (ADX) "
+            f"et de la **volatilité** (Bollinger) sur **{sym}**."
+        )
+        return f"📌 Synthèse Expert — {sym}", badge, col, meaning, live_txt, trading
+
+    if indicator_key in ("SMA 20", "SMA 50", "SMA 200", "EMA 9"):
+        ma_meta = {
+            "EMA 9": (ema9, "Moyenne Mobile Exponentielle 9 séances : réagit très vite au momentum court terme ; sert de guide de suivi de tendance dynamique (trailing visuel).", "court terme"),
+            "SMA 20": (sma20, "Moyenne Mobile Simple 20 séances (~1 mois boursier) : axe central des Bandes de Bollinger et zone classique de repli en tendance haussière.", "swing mensuel"),
+            "SMA 50": (sma50, "Moyenne Mobile Simple 50 séances (~1 trimestre) : juge de paix de la tendance intermédiaire très suivi par les gérants institutionnels.", "moyen terme"),
+            "SMA 200": (sma200, "Moyenne Mobile Simple 200 séances (~1 an) : frontière institutionnelle entre marché haussier (Bull) et baissier (Bear).", "long terme"),
+        }
+        ma_val, meaning, horizon = ma_meta[indicator_key]
+        diff = _pct_vs(close, ma_val)
+        if diff is None:
+            return indicator_key, "DONNÉES INSUFFISANTES", "#94a3b8", meaning, "Pas assez d'historique pour calculer cette moyenne.", "Allonger la période d'historique."
+        if diff >= 0:
+            badge = f"AU-DESSUS ({diff:+.2f}%)"
+            col = "#00ff88" if diff < 12 else "#f59e0b"
+            live = f"Cours : **{close:.2f}** vs {indicator_key} : **{ma_val:.2f}** (**{diff:+.2f}%**)."
+            if diff > 12:
+                trading = f"Tendance {horizon} haussière mais cours déjà très étiré (+{diff:.1f}%). Mieux vaut attendre un retour vers {indicator_key} plutôt que d'acheter au plus haut."
+            else:
+                trading = f"Dynamique {horizon} saine. Tant que le cours clôture au-dessus de **{ma_val:.2f}**, cette moyenne joue un rôle de **support dynamique**."
+        else:
+            badge = f"EN DESSOUS ({diff:+.2f}%)"
+            col = "#ff4b4b"
+            live = f"Cours : **{close:.2f}** vs {indicator_key} : **{ma_val:.2f}** (**{diff:+.2f}%**)."
+            trading = f"Sous {indicator_key}, la pente {horizon} est fragile : cette ligne fait désormais **résistance**. Attendre une reconquête confirmée avant d'acheter."
+        return f"📈 {indicator_key} — {sym}", badge, col, meaning, live, trading
+
+    if indicator_key == "VWAP":
+        diff = _pct_vs(close, vwap)
+        meaning = "Volume-Weighted Average Price (14j) : **prix moyen pondéré par les volumes**. C'est le prix d'équilibre réel payé par les institutionnels sur les deux dernières semaines."
+        if diff is None:
+            return f"📈 VWAP — {sym}", "INDISPONIBLE", "#94a3b8", meaning, "Données de volume insuffisantes.", "Vérifier la disponibilité des volumes."
+        if diff >= 0:
+            return (
+                f"📈 VWAP — {sym}", f"CONTRÔLE ACHETEUR ({diff:+.2f}%)", "#00ff88", meaning,
+                f"Cours (**{close:.2f}**) au-dessus du VWAP (**{vwap:.2f}**).",
+                "Les acheteurs récents sont en gain : un repli sur le VWAP attire souvent des ordres d'achat institutionnels.",
+            )
+        return (
+            f"📈 VWAP — {sym}", f"PRESSION VENDEUSE ({diff:+.2f}%)", "#ff4b4b", meaning,
+            f"Cours (**{close:.2f}**) sous le VWAP (**{vwap:.2f}**).",
+            "La majorité des acheteurs des 14 derniers jours est en perte latente : les rebonds vers le VWAP risquent d'être vendus.",
+        )
+
+    if indicator_key == "Bandes de Bollinger":
+        meaning = "Enveloppe statistique à ±2 écarts-types autour de la SMA 20 (~95% des cours restent à l'intérieur). Mesure à la fois l'**excès de prix** et la **compression de volatilité (Squeeze)**."
+        if bb_pct is None or bb_w is None or bb_up is None or bb_lo is None:
+            return f"📊 Bandes de Bollinger — {sym}", "INDISPONIBLE", "#94a3b8", meaning, "Historique insuffisant (< 20 jours).", "Attendre 20 séances de données."
+        pct100 = bb_pct * 100.0
+        w100 = bb_w * 100.0
+        live = f"Bande Haute : **{bb_up:.2f}** | Bande Basse : **{bb_lo:.2f}** | Position %B : **{pct100:.1f}%** | Largeur : **{w100:.2f}%**."
+        if w100 < 6.0:
+            badge, col = f"SQUEEZE ({w100:.1f}%)", "#00d2ff"
+            trading = "Compression forte de volatilité (< 6%) : un mouvement directionnel violent se prépare. Surveiller la cassure de la bande haute (avec volume) ou basse."
+        elif pct100 > 95.0:
+            badge, col = f"EXCÈS HAUT (%B {pct100:.0f}%)", "#f59e0b"
+            trading = "Le prix touche ou dépasse la bande supérieure : fort momentum mais risque de respiration à court terme vers la SMA 20."
+        elif pct100 < 5.0:
+            badge, col = f"EXCÈS BAS (%B {pct100:.0f}%)", "#00ff88"
+            trading = "Prix écrasé sur la bande inférieure : excès baissier possible. Chercher un signal de retournement haussier avant d'intervenir."
+        else:
+            badge, col = f"ZONE NORMALE (%B {pct100:.0f}%)", "#38bdf8"
+            trading = "Évolution régulière dans le canal. Au-dessus de 50% (SMA 20), le contrôle reste haussier."
+        return f"📊 Bandes de Bollinger — {sym}", badge, col, meaning, live, trading
+
+    if indicator_key == "Canal Donchian 20j":
+        meaning = "Enveloppe des **plus hauts et plus bas des 20 dernières séances** (stratégie des Tortues). Sert à repérer les cassures de range (**breakouts**) et les niveaux de stop structurels."
+        if df_hist_full is None or df_hist_full.empty or "High" not in df_hist_full.columns or close is None:
+            return f"📏 Canal Donchian 20j — {sym}", "INDISPONIBLE", "#94a3b8", meaning, "Données manquantes.", "N/A"
+        d_hi = float(df_hist_full["High"].rolling(20, min_periods=10).max().iloc[-1])
+        d_lo = float(df_hist_full["Low"].rolling(20, min_periods=10).min().iloc[-1])
+        pos = ((close - d_lo) / (d_hi - d_lo) * 100.0) if d_hi > d_lo else 50.0
+        live = f"Plafond 20j : **{d_hi:.2f}** | Plancher 20j : **{d_lo:.2f}** | Position dans le canal : **{pos:.1f}%**."
+        if pos >= 90.0:
+            badge, col = f"BREAKOUT HAUT ({pos:.0f}%)", "#00ff88"
+            trading = "Le titre teste son plus haut mensuel : une clôture au-dessus avec volume valide un breakout haussier."
+        elif pos <= 15.0:
+            badge, col = f"TEST PLANCHER ({pos:.0f}%)", "#ff4b4b"
+            trading = "Proche du plus bas 20j : zone critique. Un rebond offre un stop serré, mais une cassure accélère la baisse."
+        else:
+            badge, col = f"MILIEU DE CANAL ({pos:.0f}%)", "#38bdf8"
+            trading = "Prix à l'intérieur du range des 20 derniers jours : pas de cassure active pour le moment."
+        return f"📏 Canal Donchian 20j — {sym}", badge, col, meaning, live, trading
+
+    if indicator_key == "RSI (14)":
+        meaning = "Relative Strength Index (14j) : mesure la **vitesse et l'amplitude des hausses vs baisses** sur une échelle 0–100. Repère les excès acheteurs (>75) et vendeurs (<30)."
+        if rsi is None:
+            return f"⚡ RSI (14) — {sym}", "INDISPONIBLE", "#94a3b8", meaning, "Données insuffisantes.", "Attendre 14 séances."
+        live = f"RSI actuel : **{rsi:.1f}** (zone neutre : 30–70, bouclier surachat du robot : **75**)."
+        if rsi > 75:
+            return f"⚡ RSI (14) — {sym}", f"SURACHAT ({rsi:.1f})", "#ff4b4b", meaning, live, "Excès haussier marqué : le **Bouclier RSI (>75)** bloque les achats du robot pour éviter d'acheter juste avant une correction."
+        if rsi < 30:
+            return f"⚡ RSI (14) — {sym}", f"SURVENTE ({rsi:.1f})", "#00ff88", meaning, live, "Vendeurs potentiellement épuisés : zone de **rebond technique** si le cours stabilise et si la tendance de fond reste saine."
+        if rsi >= 50:
+            return f"⚡ RSI (14) — {sym}", f"MOMENTUM HAUSSIER ({rsi:.1f})", "#00ff88", meaning, live, "Zone idéale en tendance haussière : les acheteurs gardent la main sans surchauffe dangereuse."
+        return f"⚡ RSI (14) — {sym}", f"MOMENTUM FAIBLE ({rsi:.1f})", "#f59e0b", meaning, live, "Sous 50, la pression vendeuse domine encore : attendre le franchissement de 50 pour confirmer un retournement."
+
+    if indicator_key == "MACD & Histogramme":
+        meaning = "Convergence/Divergence des moyennes exponentielles 12 et 26 (normalisée par le prix). L'**histogramme** (barres) mesure l'accélération de la tendance : vert = accélération haussière, rouge = décélération."
+        if macd is None or sig_l is None or macd_h is None:
+            return f"🌊 MACD — {sym}", "INDISPONIBLE", "#94a3b8", meaning, "Données insuffisantes.", "Attendre 26 séances."
+        live = f"MACD : **{macd*100:+.2f}%** | Signal : **{sig_l*100:+.2f}%** | Histogramme : **{macd_h*100:+.3f}%**."
+        if macd_h > 0 and macd > 0:
+            return f"🌊 MACD — {sym}", "IMPULSION HAUSSIÈRE", "#00ff88", meaning, live, "MACD au-dessus de son signal et au-dessus de 0 : tendance haussière confirmée et accélérée."
+        if macd_h > 0:
+            return f"🌊 MACD — {sym}", "REPRISE EN COURS", "#00d2ff", meaning, live, "Croisement haussier (histogramme vert) encore sous 0 : début possible de retournement à la hausse."
+        if macd_h < 0 and macd < 0:
+            return f"🌊 MACD — {sym}", "IMPULSION BAISSIÈRE", "#ff4b4b", meaning, live, "MACD sous son signal et sous 0 : pression vendeuse active, éviter d'entrer à contre-tendance."
+        return f"🌊 MACD — {sym}", "ESSOUFFLEMENT", "#f59e0b", meaning, live, "Histogramme rouge (MACD repasse sous son signal) : perte de vitesse haussière, surveiller les prises de profit."
+
+    if indicator_key == "ADX & DI Diff":
+        meaning = "**ADX (14)** mesure uniquement la **force de la tendance** (indépendamment du sens : <20 = range, >25 = tendance forte). **DI Diff (+DI − -DI)** indique qui domine : vert = acheteurs, rouge = vendeurs."
+        if adx is None:
+            return f"🧭 ADX & DI Diff — {sym}", "INDISPONIBLE", "#94a3b8", meaning, "Données insuffisantes.", "Attendre 14 séances."
+        di_txt = f"{di_diff:+.1f}" if di_diff is not None else "N/A"
+        live = f"ADX (14) : **{adx:.1f}** (seuil tendance : **25**) | DI Diff (+DI / -DI) : **{di_txt}**."
+        if adx >= 25 and (di_diff or 0) > 0:
+            return f"🧭 ADX & DI Diff — {sym}", f"TENDANCE HAUSSIÈRE FORTE ({adx:.1f})", "#00ff88", meaning, live, "Configuration de suivi de tendance idéale : forte impulsion directionnelle contrôlée par les acheteurs."
+        if adx >= 25 and (di_diff or 0) < 0:
+            return f"🧭 ADX & DI Diff — {sym}", f"TENDANCE BAISSIÈRE FORTE ({adx:.1f})", "#ff4b4b", meaning, live, "Forte tendance dirigée par les vendeurs : ne pas tenter d'attraper le couteau qui tombe."
+        return f"🧭 ADX & DI Diff — {sym}", f"MARCHÉ EN RANGE ({adx:.1f})", "#f59e0b", meaning, live, "ADX sous 25 : tendance faible ou latérale. Les stratégies de suivi de tendance risquent des faux signaux ; privilégier les bornes de range."
+
+    if indicator_key == "Volume & Ratio":
+        meaning = "Nombre de titres échangés par séance. Le **Volume Ratio** compare le volume du jour à sa moyenne des 20 derniers jours : les mouvements validés par un pic (>1.5×) reflètent l'activité des **institutionnels**."
+        if vol_ratio is None:
+            return f"📦 Volume — {sym}", "INDISPONIBLE", "#94a3b8", meaning, "Données de volume absentes.", "N/A"
+        live = f"Volume Ratio actuel : **{vol_ratio:.2f}×** la moyenne 20 jours."
+        if vol_ratio >= 1.5:
+            return f"📦 Volume — {sym}", f"AFFLUX INSTITUTIONNEL ({vol_ratio:.2f}×)", "#00ff88", meaning, live, "Activité nettement supérieure à la normale : un mouvement de prix aujourd'hui est **fortement validé** (cassure fiable ou capitulation)."
+        if vol_ratio < 0.7:
+            return f"📦 Volume — {sym}", f"FAIBLE PARTICIPATION ({vol_ratio:.2f}×)", "#f59e0b", meaning, live, "Peu de conviction derrière le mouvement du jour : méfiance vis-à-vis des cassures sans volume."
+        return f"📦 Volume — {sym}", f"VOLUME NORMAL ({vol_ratio:.2f}×)", "#38bdf8", meaning, live, "Échanges dans la norme des 20 dernières séances, sans anomalie particulière."
+
+    if indicator_key == "CMF (20)":
+        meaning = "Chaikin Money Flow (20j) : mesure entre **−1 et +1** si l'action clôture plutôt près de ses plus hauts avec du volume (**accumulation** > 0) ou près de ses plus bas (**distribution** < 0)."
+        if cmf is None:
+            return f"💰 CMF (20) — {sym}", "INDISPONIBLE", "#94a3b8", meaning, "Données insuffisantes.", "N/A"
+        live = f"CMF (20) actuel : **{cmf:+.2f}**."
+        if cmf > 0.05:
+            return f"💰 CMF (20) — {sym}", f"ACCUMULATION ({cmf:+.2f})", "#00ff88", meaning, live, "Flux de capitaux acheteurs net sur 20 jours : soutient la poursuite d'une hausse."
+        if cmf < -0.05:
+            return f"💰 CMF (20) — {sym}", f"DISTRIBUTION ({cmf:+.2f})", "#ff4b4b", meaning, live, "Sorties nettes de capitaux : même si le prix tient, les gros porteurs allègent leurs positions."
+        return f"💰 CMF (20) — {sym}", f"FLUX NEUTRES ({cmf:+.2f})", "#94a3b8", meaning, live, "Équilibre entre pression acheteuse et vendeuse sur les 20 dernières séances."
+
+    if indicator_key == "NATR (%) / Volatilité":
+        meaning = "Normalized Average True Range (ATR / Prix en %) : mesure l'**amplitude moyenne quotidienne** d'une action. Sert à calibrer la distance des Stop-Loss et la taille des positions."
+        if natr is None:
+            return f"🌪️ NATR (%) — {sym}", "INDISPONIBLE", "#94a3b8", meaning, "Données insuffisantes.", "N/A"
+        natr_pct = natr * 100.0
+        live = f"NATR actuel : **{natr_pct:.2f}%** par jour (Stop ATR 1.5× ≈ **{natr_pct*1.5:.1f}%**, TP ATR 3× ≈ **{natr_pct*3.0:.1f}%**)."
+        if natr_pct >= 4.0:
+            return f"🌪️ NATR (%) — {sym}", f"TRÈS VOLATILE ({natr_pct:.2f}%)", "#ff4b4b", meaning, live, "Forts mouvements quotidiens : un stop fixe trop serré (ex: 3%) risque d'être touché par du bruit normal."
+        if natr_pct <= 1.5:
+            return f"🌪️ NATR (%) — {sym}", f"VALEUR CALME ({natr_pct:.2f}%)", "#00ff88", meaning, live, "Faible volatilité quotidienne : idéale pour des stops serrés et un sizing stable."
+        return f"🌪️ NATR (%) — {sym}", f"VOLATILITÉ MODÉRÉE ({natr_pct:.2f}%)", "#38bdf8", meaning, live, "Volatilité standard bien adaptée au couple SL 4% / TP 6% de l'Autopilot."
+
+    if indicator_key == "Bollinger %B & Width":
+        meaning = "**BB %B** situe le prix entre la bande basse (0%) et haute (100%). **BB Width** mesure l'écartement entre les deux bandes : sous 6%, il signale un **Squeeze** (calme avant tempête)."
+        if bb_pct is None or bb_w is None:
+            return f"📐 Bollinger %B & Width — {sym}", "INDISPONIBLE", "#94a3b8", meaning, "Données insuffisantes.", "N/A"
+        p100, w100 = bb_pct * 100.0, bb_w * 100.0
+        live = f"BB %B : **{p100:.1f}%** | BB Width : **{w100:.2f}%**."
+        if w100 < 6.0:
+            return f"📐 Bollinger %B & Width — {sym}", f"SQUEEZE ACTIF ({w100:.1f}%)", "#00d2ff", meaning, live, "Volatilité comprimée au minimum : attendre le départ du breakout pour suivre la direction."
+        return f"📐 Bollinger %B & Width — {sym}", f"%B {p100:.0f}% · Width {w100:.1f}%", "#38bdf8", meaning, live, "Si %B reste > 50% avec Width qui s'élargit, la tendance haussière gagne en expansion."
+
+    if indicator_key == "Stochastique %K":
+        meaning = "Oscillateur rapide (14j) situant le cours de clôture entre le plus bas et le plus haut récents (0–100). Plus nerveux que le RSI pour le **timing d'entrée court terme**."
+        if stoch is None:
+            return f"🎯 Stochastique %K — {sym}", "INDISPONIBLE", "#94a3b8", meaning, "Données insuffisantes.", "N/A"
+        live = f"Stochastique %K actuel : **{stoch:.1f}** (survente < 20, surachat > 80)."
+        if stoch > 80:
+            return f"🎯 Stochastique %K — {sym}", f"SURACHAT ({stoch:.1f})", "#ff4b4b", meaning, live, "Cours près du sommet de son range 14j : possible pause à court terme (attention : en tendance forte, il peut rester >80 longtemps)."
+        if stoch < 20:
+            return f"🎯 Stochastique %K — {sym}", f"SURVENTE ({stoch:.1f})", "#00ff88", meaning, live, "Cours près du bas de son range 14j : guetter un croisement haussier pour un point d'entrée précoce."
+        return f"🎯 Stochastique %K — {sym}", f"ZONE NEUTRE ({stoch:.1f})", "#38bdf8", meaning, live, "Position intermédiaire sans excès immédiat."
+
+    if indicator_key == "Kaufman ER (10)":
+        meaning = "Efficiency Ratio de Kaufman (10j, entre **0 et 1**) : mesure la **propreté du mouvement**. Proche de 1 = tendance nette sans bruit ; proche de 0 = marché erratique en dents de scie."
+        if er10 is None:
+            return f"📐 Kaufman ER (10) — {sym}", "INDISPONIBLE", "#94a3b8", meaning, "Données insuffisantes.", "N/A"
+        live = f"Kaufman ER (10) actuel : **{er10:.2f}**."
+        if er10 >= 0.50:
+            return f"📐 Kaufman ER (10) — {sym}", f"TENDANCE PROPRE ({er10:.2f})", "#00ff88", meaning, live, "Mouvement directionnel efficace et peu bruité : les signaux techniques et le Trailing Stop fonctionnent bien."
+        if er10 <= 0.25:
+            return f"📐 Kaufman ER (10) — {sym}", f"MARCHÉ BRUITÉ ({er10:.2f})", "#f59e0b", meaning, live, "Beaucoup de zigzags pour peu de progression : risque élevé de faux signaux (whipsaw)."
+        return f"📐 Kaufman ER (10) — {sym}", f"EFFICACITÉ MOYENNE ({er10:.2f})", "#38bdf8", meaning, live, "Alternance normale d'impulsions et de petites consolidations."
+
+    return f"📊 {indicator_key} — {sym}", "ANALYSE", "#38bdf8", "Indicateur technique de l'action sélectionnée.", "Voir les valeurs affichées sur le graphique.", "Croiser cet indicateur avec la tendance (SMA 200) et la probabilité IA."
+
+
+def _build_expert_multi_commentary(sel_df, indicator_key):
+    """Construit le commentaire financier expert pour un indicateur comparé entre plusieurs actions."""
+    catalog = {
+        "Écart SMA20 (%)": ("Écart du cours par rapport à la **SMA 20** (%).", "Positif = momentum court terme haussier ; > +8% = titre déjà étiré."),
+        "Écart SMA50 (%)": ("Écart du cours par rapport à la **SMA 50** (%).", "Mesure la tendance trimestrielle institutionnelle."),
+        "Écart SMA200 (%)": ("Écart du cours par rapport à la **SMA 200** (%).", "Positif = marché haussier primaire ; négatif = sous tendance long terme."),
+        "RSI (14)": ("Oscillateur de momentum **RSI 14 jours** (0–100).", "Idéal entre 45 et 70 ; > 75 = **Bouclier surachat** (robot bloque l'achat) ; < 30 = survente."),
+        "MACD Hist": ("Accélération du momentum **MACD − Signal** (×100).", "Positif = accélération haussière ; négatif = décélération ou baisse."),
+        "Bollinger %B": ("Position du prix dans les **Bandes de Bollinger** (0% = bas, 100% = haut).", "> 80% = proche de la borne haute ; < 20% = proche du support bas."),
+        "BB Width (%)": ("Largeur relative des **Bandes de Bollinger** (%).", "< 6% = **Bollinger Squeeze** (compression avant forte accélération)."),
+        "ADX (14)": ("Force de la tendance (**ADX 14**, sans notion de sens).", "> 25 = tendance forte exploitable ; < 20 = marché latéral (range)."),
+        "DI Diff (+DI/-DI)": ("Écart directionnel **+DI − -DI**.", "Positif = domination des acheteurs ; négatif = domination des vendeurs."),
+        "Kaufman ER": ("**Efficiency Ratio** (0 à 1) : propreté de la tendance sur 10j.", "> 0.50 = mouvement propre ; < 0.25 = bruit/whipsaw."),
+        "NATR (%)": ("Volatilité quotidienne normalisée (**ATR / Cours** en %).", "Élevée (>4%) = gros décalages et risque de stop ; basse = titre calme."),
+        "Volume Ratio": ("Volume du jour / **moyenne 20 jours**.", "> 1.5× = afflux institutionnel fort validant le mouvement du prix."),
+        "CMF (20)": ("**Chaikin Money Flow** (20j, −1 à +1) : flux acheteurs vs vendeurs.", "> 0 = accumulation institutionnelle ; < 0 = distribution."),
+        "Donchian 20j (%)": ("Position du cours entre le plus bas (0%) et plus haut (100%) sur **20 jours**.", "> 90% = proximité breakout haussier ; < 15% = test de plancher."),
+        "Dist. 52s (%)": ("Distance en % par rapport au **plus haut annuel (52 semaines)**.", "Proche de 0% = leader près de ses sommets ; < -25% = titre décoté ou en baisse."),
+        "RS vs SPY 20j (%)": ("**Force Relative** sur 20j face au S&P 500 (SPY).", "Positif = l'action surperforme le marché ; négatif = sous-performance."),
+        "Prob. Achat (%)": ("Probabilité de hausse calculée par l'ensemble **XGBoost + LightGBM**.", "Le robot exige par défaut **≥ 52%** pour acheter et vend sous **45%**."),
+        "Sharpe WFA": ("Ratio rendement/risque hors-échantillon en **Walk-Forward Analysis**.", "Le filtre Qualité WFA par défaut exige **Sharpe ≥ 0.20**."),
+        "PF WFA": ("**Profit Factor** hors-échantillon (Gains bruts / Pertes brutes en WFA).", "Au-dessus de **1.05**, le modèle a été historiquement rentable après frais."),
+    }
+    meaning, trading = catalog.get(
+        indicator_key,
+        ("Indicateur technique quantitatif de l'univers analysé.", "Comparer les leaders et valeurs extrêmes avant sélection."),
+    )
+    if sel_df is None or sel_df.empty or indicator_key not in sel_df.columns:
+        return f"📊 {indicator_key}", "AUCUNE DONNÉE", "#94a3b8", meaning, "Aucune valeur disponible pour cet indicateur.", trading
+
+    tmp = sel_df[["Symbole", indicator_key]].copy()
+    tmp[indicator_key] = pd.to_numeric(tmp[indicator_key], errors="coerce")
+    tmp = tmp.dropna(subset=[indicator_key])
+    if tmp.empty:
+        return f"📊 {indicator_key}", "VALEURS MANQUANTES", "#94a3b8", meaning, "Toutes les valeurs sont vides sur cette sélection.", trading
+
+    top_row = tmp.sort_values(indicator_key, ascending=False).iloc[0]
+    bot_row = tmp.sort_values(indicator_key, ascending=True).iloc[0]
+    avg_val = float(tmp[indicator_key].mean())
+    live_lines = [
+        f"Moyenne sélection (**{len(tmp)}** actions) : **{avg_val:.2f}**",
+        f"Plus élevé : **{top_row['Symbole']}** (**{top_row[indicator_key]:.2f}**)",
+        f"Plus bas : **{bot_row['Symbole']}** (**{bot_row[indicator_key]:.2f}**)",
+    ]
+
+    if indicator_key == "RSI (14)":
+        n_ob = int((tmp[indicator_key] > 75).sum())
+        n_os = int((tmp[indicator_key] < 30).sum())
+        live_lines.append(f"Surachat (>75) : **{n_ob}** | Survente (<30) : **{n_os}**")
+        badge = f"Moy {avg_val:.1f} · {n_ob} surachat(s)"
+        col = "#ff4b4b" if n_ob > 0 else ("#00ff88" if avg_val >= 45 else "#f59e0b")
+    elif indicator_key == "Prob. Achat (%)":
+        n_ok = int((tmp[indicator_key] >= 52.0).sum())
+        live_lines.append(f"Éligibles achat (≥ 52%) : **{n_ok}/{len(tmp)}**")
+        badge = f"{n_ok}/{len(tmp)} ≥ 52%"
+        col = "#00ff88" if n_ok > 0 else "#f59e0b"
+    elif indicator_key == "PF WFA":
+        n_ok = int((tmp[indicator_key] >= 1.05).sum())
+        live_lines.append(f"Qualité WFA OK (≥ 1.05) : **{n_ok}/{len(tmp)}**")
+        badge = f"{n_ok}/{len(tmp)} PF ≥ 1.05"
+        col = "#00ff88" if n_ok > 0 else "#ff4b4b"
+    elif indicator_key == "Sharpe WFA":
+        n_ok = int((tmp[indicator_key] >= 0.20).sum())
+        live_lines.append(f"Qualité WFA OK (≥ 0.20) : **{n_ok}/{len(tmp)}**")
+        badge = f"{n_ok}/{len(tmp)} Sharpe ≥ 0.20"
+        col = "#00ff88" if n_ok > 0 else "#ff4b4b"
+    elif indicator_key in ("Écart SMA200 (%)", "Écart SMA50 (%)", "Écart SMA20 (%)", "MACD Hist", "DI Diff (+DI/-DI)", "CMF (20)", "RS vs SPY 20j (%)"):
+        n_pos = int((tmp[indicator_key] > 0).sum())
+        live_lines.append(f"En territoire positif (> 0) : **{n_pos}/{len(tmp)}**")
+        badge = f"{n_pos}/{len(tmp)} positif(s)"
+        col = "#00ff88" if n_pos >= len(tmp) / 2 else "#f59e0b"
+    elif indicator_key == "ADX (14)":
+        n_tr = int((tmp[indicator_key] >= 25.0).sum())
+        live_lines.append(f"En tendance forte (≥ 25) : **{n_tr}/{len(tmp)}**")
+        badge = f"{n_tr}/{len(tmp)} en tendance"
+        col = "#00ff88" if n_tr > 0 else "#94a3b8"
+    else:
+        badge = f"Moy {avg_val:.2f}"
+        col = "#38bdf8"
+
+    live_md = "\n".join(f"- {ln}" for ln in live_lines)
+    return f"📊 {indicator_key} — Comparatif", badge, col, meaning, live_md, trading
+
+
 def _render_technical_inspector_body(universe_symbols=None, period="5y", interval="1d", labeling_mode="triple_barrier"):
     """Contenu de la fenêtre modale d'inspection technique multi-actions (RSI, SMA, Bollinger...)."""
     top_c1, top_c2, top_c3 = st.columns([3, 1.5, 1.3])
@@ -3006,6 +3425,25 @@ def _render_technical_inspector_body(universe_symbols=None, period="5y", interva
                             )
                             st.plotly_chart(fig_2d, use_container_width=True)
 
+                displayed_m_inds = []
+                if not sel_df.empty:
+                    if chart_type == "Barres par indicateur" and sel_inds:
+                        displayed_m_inds = list(sel_inds)
+                    elif chart_type == "Radar Normalisé (0–100)" and len(sel_inds) >= 3:
+                        displayed_m_inds = list(sel_inds)
+                    elif chart_type == "Nuage 2D Personnalisé (X / Y / Couleur)" and len(avail_inds) >= 2:
+                        for c_item in (x_col, y_col, c_col):
+                            if c_item not in displayed_m_inds:
+                                displayed_m_inds.append(c_item)
+                if displayed_m_inds:
+                    with st.expander("🎓 Commentaires d'Expert Financier (cliquez sur un indicateur)", expanded=True):
+                        chosen_m_ind = _select_expert_chip(
+                            "Cliquez sur un indicateur pour afficher son décryptage financier :",
+                            displayed_m_inds,
+                            key=f"tech_insp_exp_m_chip_{chart_type}",
+                        )
+                        _render_expert_card(*_build_expert_multi_commentary(sel_df, chosen_m_ind))
+
             else:
                 avail_hist_syms = df_view["Symbole"].astype(str).tolist()
                 win_map = {
@@ -3261,6 +3699,15 @@ def _render_technical_inspector_body(universe_symbols=None, period="5y", interva
                         margin=dict(t=60, b=30),
                     )
                     st.plotly_chart(fig_hist, use_container_width=True)
+
+                    chip_options = ["📌 Synthèse Globale"] + list(sel_overlays) + list(sel_oscs)
+                    with st.expander(f"🎓 Commentaires d'Expert Financier sur {sel_hist_sym} (cliquez sur un indicateur)", expanded=True):
+                        chosen_h_ind = _select_expert_chip(
+                            "Cliquez sur une courbe ou un oscillateur pour comprendre sa signification :",
+                            chip_options,
+                            key=f"tech_insp_exp_h_chip_{sel_hist_sym}",
+                        )
+                        _render_expert_card(*_build_expert_hist_commentary(sel_hist_sym, df_plot, df_hist_full, chosen_h_ind))
 
     with tab_chart:
         plot_df = df_view.dropna(subset=["RSI (14)", "Prob. Achat (%)"]).copy()
