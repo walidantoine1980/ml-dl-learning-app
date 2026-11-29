@@ -534,6 +534,103 @@ class TestQuantCore(unittest.TestCase):
         self.assertAlmostEqual(sum(bl_w.values()), 1.0, places=4)
         self.assertGreater(bl_w['AAPL'], market_weights['AAPL'], "Une vue positive sur AAPL doit augmenter son poids par rapport au prior.")
 
+    def test_22_backtest_adaptive_thresholds_and_cash_yield(self):
+        """Vérifie que les seuils adaptatifs causaux débloquent les entrées et que le rendement cash s'applique hors marché."""
+        n = 30
+        dates = pd.date_range("2025-02-03", periods=n, freq="B")
+        probs = np.array([0.43 if i < 15 else 0.30 for i in range(n)], dtype=float)
+        bt_in = pd.DataFrame({
+            'Open':  np.full(n, 100.0),
+            'High':  np.full(n, 101.0),
+            'Low':   np.full(n, 99.0),
+            'Close': np.full(n, 100.0),
+            'ATR':   np.full(n, 2.0),
+            'Prob':  probs,
+            'Train_Base_Rate': np.full(n, 0.38),
+            'VIX':   np.full(n, 15.0),
+        }, index=dates)
+
+        # 1. Mode classique (0.55) reste 100% cash, et cash_yield_annual=0.04 fait fructifier le cash
+        t_classic = MLTrader()
+        res_classic = t_classic.run_event_driven_backtest(
+            bt_in, initial_capital=10000.0, cash_yield_annual=0.0
+        )
+        self.assertEqual(res_classic['Invested'].sum(), 0.0)
+        self.assertAlmostEqual(res_classic['Event_Portfolio_Value'].iloc[-1], 10000.0, places=4)
+
+        res_cash_yield = t_classic.run_event_driven_backtest(
+            bt_in, initial_capital=10000.0, cash_yield_annual=0.04
+        )
+        self.assertEqual(res_cash_yield['Invested'].sum(), 0.0)
+        self.assertGreater(res_cash_yield['Event_Portfolio_Value'].iloc[-1], 10040.0)
+
+        # 2. Mode adaptatif (0.38 + 0.03 = 0.41) entre bien quand Prob=0.43 puis sort quand Prob=0.30 < 0.34
+        res_ad = t_classic.run_event_driven_backtest(
+            bt_in, initial_capital=10000.0,
+            use_adaptive_thresholds=True, adaptive_entry_margin=0.03, adaptive_exit_margin=0.04
+        )
+        self.assertGreater(res_ad['Invested'].sum(), 0.0, "Le seuil adaptatif doit débloquer les entrées.")
+        self.assertTrue(np.allclose(res_ad['Entry_Threshold'].values, 0.41))
+        self.assertTrue(np.allclose(res_ad['Exit_Threshold'].values, 0.34))
+
+        # 3. Fallback strictement causal sans colonne Train_Base_Rate
+        bt_no_br = bt_in.drop(columns=['Train_Base_Rate'])
+        res_fb = t_classic.run_event_driven_backtest(
+            bt_no_br, initial_capital=10000.0, use_adaptive_thresholds=True
+        )
+        self.assertIn('Entry_Threshold', res_fb.columns)
+        self.assertIn('Exit_Threshold', res_fb.columns)
+
+    def test_23_backtest_autopilot_mirror_partial_tp_and_non_mutating_simulate(self):
+        """Vérifie le TP Partiel, le TP/SL/Trailing % et la non-mutation de simulate_backtest."""
+        dates = pd.date_range("2025-03-03", periods=7, freq="B")
+        bt_in = pd.DataFrame({
+            'Open':  [100.0, 100.0, 101.0, 103.5, 106.0, 106.0, 106.0],
+            'High':  [100.5, 101.0, 104.0, 104.0, 106.5, 106.5, 106.5],
+            'Low':   [99.5,  99.5,  100.5, 102.5, 105.0, 105.0, 105.0],
+            'Close': [100.0, 100.5, 103.5, 103.5, 106.0, 106.0, 106.0],
+            'ATR':   [2.0,   2.0,   2.0,   2.0,   2.0,   2.0,   2.0],
+            'Prob':  [0.60,  0.60,  0.60,  0.60,  0.60,  0.60,  0.60],
+            'VIX':   [15.0,  15.0,  15.0,  15.0,  15.0,  15.0,  15.0],
+        }, index=dates)
+
+        trader = MLTrader()
+        base_bt = trader.run_event_driven_backtest(bt_in, initial_capital=10000.0)
+        orig_metrics = dict(trader.advanced_metrics)
+        orig_trades = list(trader.closed_trades)
+        orig_bt_ref = trader.backtest_results
+        trader.backtest_results = base_bt
+
+        bt_sim, sim_adv, sim_trades = trader.simulate_backtest(
+            initial_capital=10000.0,
+            entry_threshold=0.52,
+            exit_threshold=0.45,
+            use_atr_stops=False,
+            use_trailing_stop=True,
+            trailing_stop_pct=3.0,
+            use_breakeven_stop=True,
+            take_profit_pct=5.0,
+            stop_loss_pct=4.0,
+            use_partial_take_profit=True,
+            partial_take_profit_pct=3.0,
+            partial_take_profit_ratio=0.45,
+        )
+
+        # Vérifie que simulate_backtest ne mute PAS l'état de trader
+        self.assertEqual(trader.advanced_metrics, orig_metrics)
+        self.assertEqual(trader.closed_trades, orig_trades)
+        self.assertIs(trader.backtest_results, base_bt)
+
+        # Jour 1 achat (~100.1), Jour 2 High=104.0 >= +3% -> TP Partiel 45%, Jour 4 Open=106 >= +5% -> Take Profit
+        reasons = [t['reason'] for t in sim_trades]
+        self.assertTrue(any(r.startswith("TP Partiel (+3.0% · 45%)") for r in reasons), f"TP Partiel attendu, obtenu: {reasons}")
+        self.assertTrue(any(r.startswith("Take Profit (+5.0%)") for r in reasons), f"Take Profit 5% attendu, obtenu: {reasons}")
+        self.assertIn("PARTIAL_TP", bt_sim['Trade_Event'].values)
+        self.assertIn("BUY", bt_sim['Trade_Event'].values)
+        self.assertIn("SELL", bt_sim['Trade_Event'].values)
+        self.assertGreater(sim_adv.get('Profit Factor', 0.0), 0.0)
+        self.assertGreater(bt_sim['Event_Portfolio_Value'].iloc[-1], 10000.0)
+
 
 if __name__ == "__main__":
     unittest.main()

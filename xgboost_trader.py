@@ -698,92 +698,309 @@ def run_single_mode(ticker, period, interval, initial_capital, optimize_model, u
 
     with tab2:
         if trader.is_trained:
-            bt_df = trader.backtest_results
-            bt_df['Port_Strategy'] = initial_capital * bt_df['Cum_Strategy_Return']
-            bt_df['Port_Market'] = initial_capital * bt_df['Cum_Market_Return']
-            
-            fig_perf = go.Figure()
-            fig_perf.add_trace(go.Scatter(x=bt_df.index, y=bt_df['Port_Strategy'], name='Portefeuille XGBoost ($)', line=dict(color='#00ff00', width=2)))
-            fig_perf.add_trace(go.Scatter(x=bt_df.index, y=bt_df['Port_Market'], name='Portefeuille Buy & Hold ($)', line=dict(color='gray', dash='dash')))
-            fig_perf.update_layout(height=500, template="plotly_dark", title="Évolution du Portefeuille (Données de Test)", yaxis_title="Valeur en $")
-            st.plotly_chart(fig_perf, use_container_width=True)
-            
-            st.subheader("📉 Larmes Quantitatives (Tearsheet)")
-            adv = getattr(trader, 'advanced_metrics', {})
-            
-            final_strategy = bt_df['Port_Strategy'].iloc[-1]
-            final_market = bt_df['Port_Market'].iloc[-1]
-            profit_strategy = final_strategy - initial_capital
-            profit_market = final_market - initial_capital
-            diff_profit = profit_strategy - profit_market
-            
-            m1, m2, m3, m4, m5 = st.columns(5)
-            m1.metric("Capital Final", f"{final_strategy:,.2f} $", delta=f"{profit_strategy:+,.2f} $")
-            m2.metric("Win Rate", f"{adv.get('Win Rate', 0)*100:.1f}%")
-            m3.metric("Max Drawdown", f"{adv.get('Max Drawdown', 0)*100:.2f}%")
-            m4.metric("Sharpe", f"{adv.get('Sharpe Ratio', 0):.2f}")
-            if diff_profit > 0:
-                m5.metric("Alpha", f"+{diff_profit:,.2f} $", delta="IA bat le marché", delta_color="normal")
+            raw_bt = getattr(trader, 'backtest_results', None)
+            if raw_bt is None or len(raw_bt) == 0:
+                st.info("Aucun historique de backtest disponible pour ce modèle. Cliquez sur « Entraîner l'IA sur cette action » pour générer la courbe de test.")
             else:
-                m5.metric("Alpha", f"{diff_profit:,.2f} $", delta="Marché bat l'IA", delta_color="inverse")
-                
-            st.divider()
-            t1, t2, t3, t4, t5 = st.columns(5)
-            t1.metric("CAGR", f"{adv.get('CAGR', 0)*100:.2f}%", help="Taux de croissance annuel composé de la stratégie.")
-            t2.metric("Profit Factor", f"{adv.get('Profit Factor', 0):.2f}", help="Ratio Gains bruts / Pertes brutes (> 1.5 recommandé).")
-            t3.metric("Calmar Ratio", f"{adv.get('Calmar Ratio', 0):.2f}", help="CAGR / |Max Drawdown|.")
-            t4.metric("Exposition", f"{adv.get('Exposure %', 0)*100:.1f}%", help="Pourcentage du temps passé investi sur le marché.")
-            t5.metric("Sharpe Buy & Hold", f"{adv.get('Market Sharpe Ratio', 0):.2f}", help="Sharpe du marché sur la même période de test.")
+                with st.expander("🎛️ Laboratoire Backtest (re-simulation instantanée sans ré-entraîner)", expanded=True):
+                    bt_profile = st.radio(
+                        "Profil de simulation Backtest",
+                        [
+                            "Classique (55% / 45%)",
+                            "Adaptatif WFA (auto)",
+                            "Miroir Autopilot",
+                            "Personnalisé",
+                        ],
+                        horizontal=True,
+                        key=f"bt_lab_profile_{ticker}",
+                        help="Re-simule uniquement le backtest sur les prédictions de test déjà calculées, sans modifier le modèle ni le robot réel.",
+                    )
 
-            st.divider()
-            n1, n2, n3 = st.columns(3)
-            var_pct = adv.get('VaR (95%)', 0) * 100
-            cvar_pct = adv.get('CVaR', 0) * 100
-            prob_ruin = adv.get('Probabilité de Ruine', 0) * 100
-            n1.metric("VaR Historique (95%)", f"{var_pct:.2f}%", help="Perte maximale journalière dans 95% des cas.")
-            n2.metric("CVaR (Expected Shortfall)", f"{cvar_pct:.2f}%", help="Perte moyenne lorsque la VaR est dépassée (Risque extrême).")
-            n3.metric("Probabilité de Ruine (MC)", f"{prob_ruin:.2f}%", help="Probabilité de perdre 20% du capital (Bootstrap Monte Carlo).")
+                    saved_auto_cfg = load_auto_trader_config()
+                    sim_use_adaptive = False
+                    sim_adaptive_entry_margin = 0.03
+                    sim_adaptive_exit_margin = 0.04
+                    sim_entry_thr = 0.55
+                    sim_exit_thr = 0.45
+                    sim_use_atr_stops = True
+                    sim_use_trailing_stop = bool(use_trailing_stop)
+                    sim_trailing_atr_mult = 2.0
+                    sim_trailing_stop_pct = 0.0
+                    sim_use_breakeven = True
+                    sim_tp_pct = 0.0
+                    sim_sl_pct = 0.0
+                    sim_use_partial_tp = False
+                    sim_partial_tp_pct = 3.0
+                    sim_partial_tp_ratio = 0.45
+                    sim_use_regime_filters = bool(use_regime_filters)
+                    sim_use_vol_sizing = bool(use_vol_sizing)
+
+                    if bt_profile == "Adaptatif WFA (auto)":
+                        sim_use_adaptive = True
+                        ac1, ac2 = st.columns(2)
+                        sim_adaptive_entry_margin = ac1.slider(
+                            "Marge d'entrée au-dessus du taux de base (%)",
+                            min_value=0.0, max_value=12.0, value=3.0, step=0.5,
+                            key=f"bt_lab_ad_in_{ticker}",
+                        ) / 100.0
+                        sim_adaptive_exit_margin = ac2.slider(
+                            "Marge de sortie sous le taux de base (%)",
+                            min_value=1.0, max_value=15.0, value=4.0, step=0.5,
+                            key=f"bt_lab_ad_out_{ticker}",
+                        ) / 100.0
+                        st.caption("Débloque les plateaux plats Triple Barrier + Calibration en ajustant automatiquement le seuil selon le taux de base d'entraînement (strictement causal).")
+                    elif bt_profile == "Miroir Autopilot":
+                        sim_entry_thr = float(saved_auto_cfg.min_buy_prob)
+                        sim_exit_thr = float(saved_auto_cfg.sell_prob_threshold)
+                        sim_use_atr_stops = bool(saved_auto_cfg.use_atr_stops)
+                        sim_use_trailing_stop = bool(saved_auto_cfg.use_trailing_stop)
+                        sim_trailing_atr_mult = float(saved_auto_cfg.trailing_atr_mult)
+                        sim_trailing_stop_pct = float(saved_auto_cfg.trailing_stop_pct)
+                        sim_use_breakeven = bool(saved_auto_cfg.use_breakeven_stop)
+                        sim_tp_pct = float(saved_auto_cfg.take_profit_pct)
+                        sim_sl_pct = float(saved_auto_cfg.stop_loss_pct)
+                        sim_use_partial_tp = bool(saved_auto_cfg.use_partial_take_profit)
+                        sim_partial_tp_pct = float(saved_auto_cfg.partial_take_profit_pct)
+                        sim_partial_tp_ratio = float(saved_auto_cfg.partial_take_profit_ratio)
+                        sim_use_regime_filters = bool(saved_auto_cfg.use_sma200_filter or saved_auto_cfg.use_rsi_shield)
+                        st.info(
+                            f"**Réglages Autopilot chargés :** Achat `>= {sim_entry_thr*100:.0f}%` · Vente `<= {sim_exit_thr*100:.0f}%` · "
+                            f"TP `{sim_tp_pct:.1f}%` · SL `{sim_sl_pct:.1f}%` · Trailing `{sim_trailing_stop_pct:.1f}%` "
+                            f"({'TP Partiel ' + f'{sim_partial_tp_pct:.1f}% ({int(round(sim_partial_tp_ratio*100))}%)' if sim_use_partial_tp else 'Sans TP Partiel'})"
+                        )
+                    elif bt_profile == "Personnalisé":
+                        pc1, pc2, pc3, pc4 = st.columns(4)
+                        sim_entry_thr = pc1.slider("Seuil Achat IA (%)", 35, 75, int(round(saved_auto_cfg.min_buy_prob * 100)), 1, key=f"bt_lab_in_{ticker}") / 100.0
+                        sim_exit_thr = pc2.slider("Seuil Vente IA (%)", 25, 65, int(round(saved_auto_cfg.sell_prob_threshold * 100)), 1, key=f"bt_lab_out_{ticker}") / 100.0
+                        sim_tp_pct = pc3.number_input("Take-Profit (%)", 0.0, 100.0, float(saved_auto_cfg.take_profit_pct), 0.5, key=f"bt_lab_tp_{ticker}")
+                        sim_sl_pct = pc4.number_input("Stop-Loss (%)", 0.0, 50.0, float(saved_auto_cfg.stop_loss_pct), 0.5, key=f"bt_lab_sl_{ticker}")
+
+                        pd1, pd2, pd3, pd4 = st.columns(4)
+                        sim_use_adaptive = pd1.checkbox("Seuils Adaptatifs (WFA)", value=False, key=f"bt_lab_ad_{ticker}")
+                        sim_trailing_stop_pct = pd2.number_input("Trailing Stop (%)", 0.0, 20.0, float(saved_auto_cfg.trailing_stop_pct), 0.25, key=f"bt_lab_tsl_{ticker}")
+                        sim_use_partial_tp = pd3.checkbox("TP Partiel", value=bool(saved_auto_cfg.use_partial_take_profit), key=f"bt_lab_ptp_{ticker}")
+                        sim_partial_tp_pct = pd4.number_input("Seuil TP Partiel (%)", 0.5, 50.0, float(saved_auto_cfg.partial_take_profit_pct), 0.25, key=f"bt_lab_ptp_pct_{ticker}")
+                        if sim_use_partial_tp:
+                            sim_partial_tp_ratio = st.slider(
+                                "Part vendue TP Partiel (%)", 20, 80,
+                                int(round(saved_auto_cfg.partial_take_profit_ratio * 100)), 5,
+                                key=f"bt_lab_ptp_ratio_{ticker}",
+                            ) / 100.0
+
+                    cash_yield_pct = st.slider(
+                        "Rendement du Cash hors marché (%/an)",
+                        min_value=0.0, max_value=6.0, value=0.0, step=0.5,
+                        key=f"bt_lab_cash_yield_{ticker}",
+                        help="Simule la rémunération du capital lorsqu'il est 100% cash (ex: fonds monétaire à 3,5%/an).",
+                    )
+
+                if bt_profile == "Classique (55% / 45%)" and cash_yield_pct == 0.0:
+                    bt_df = raw_bt.copy()
+                    adv = dict(getattr(trader, 'advanced_metrics', {}))
+                    trades_list = list(getattr(trader, 'closed_trades', []))
+                    # Recalibrage sur le capital initial choisi dans la sidebar si différent
+                    if float(initial_capital) != 100000.0:
+                        bt_df, adv, trades_list = trader.simulate_backtest(
+                            initial_capital=float(initial_capital),
+                            use_trailing_stop=bool(use_trailing_stop),
+                            use_regime_filters=bool(use_regime_filters),
+                            use_vol_sizing=bool(use_vol_sizing),
+                        )
+                else:
+                    bt_df, adv, trades_list = trader.simulate_backtest(
+                        initial_capital=float(initial_capital),
+                        use_atr_stops=sim_use_atr_stops,
+                        use_breakeven_stop=sim_use_breakeven,
+                        use_trailing_stop=sim_use_trailing_stop,
+                        use_regime_filters=sim_use_regime_filters,
+                        use_vol_sizing=sim_use_vol_sizing,
+                        entry_threshold=sim_entry_thr,
+                        exit_threshold=sim_exit_thr,
+                        use_adaptive_thresholds=sim_use_adaptive,
+                        adaptive_entry_margin=sim_adaptive_entry_margin,
+                        adaptive_exit_margin=sim_adaptive_exit_margin,
+                        take_profit_pct=sim_tp_pct,
+                        stop_loss_pct=sim_sl_pct,
+                        trailing_stop_pct=sim_trailing_stop_pct,
+                        trailing_atr_mult=sim_trailing_atr_mult,
+                        use_partial_take_profit=sim_use_partial_tp,
+                        partial_take_profit_pct=sim_partial_tp_pct,
+                        partial_take_profit_ratio=sim_partial_tp_ratio,
+                        cash_yield_annual=cash_yield_pct / 100.0,
+                    )
+
+                bt_df['Port_Strategy'] = float(initial_capital) * bt_df['Cum_Strategy_Return']
+                bt_df['Port_Market'] = float(initial_capital) * bt_df['Cum_Market_Return']
+
+                fig_perf = go.Figure()
+                fig_perf.add_trace(go.Scatter(x=bt_df.index, y=bt_df['Port_Strategy'], name='Portefeuille XGBoost ($)', line=dict(color='#00ff00', width=2)))
+                fig_perf.add_trace(go.Scatter(x=bt_df.index, y=bt_df['Port_Market'], name='Portefeuille Buy & Hold ($)', line=dict(color='gray', dash='dash')))
+                if 'Trade_Event' in bt_df.columns:
+                    buys_df = bt_df[bt_df['Trade_Event'] == 'BUY']
+                    sells_df = bt_df[bt_df['Trade_Event'] == 'SELL']
+                    ptp_df = bt_df[bt_df['Trade_Event'] == 'PARTIAL_TP']
+                    if not buys_df.empty:
+                        fig_perf.add_trace(go.Scatter(
+                            x=buys_df.index, y=buys_df['Port_Strategy'], mode='markers', name='Achat',
+                            marker=dict(symbol='triangle-up', size=8, color='#22c55e')
+                        ))
+                    if not ptp_df.empty:
+                        fig_perf.add_trace(go.Scatter(
+                            x=ptp_df.index, y=ptp_df['Port_Strategy'], mode='markers', name='TP Partiel',
+                            marker=dict(symbol='diamond', size=8, color='#38bdf8')
+                        ))
+                    if not sells_df.empty:
+                        fig_perf.add_trace(go.Scatter(
+                            x=sells_df.index, y=sells_df['Port_Strategy'], mode='markers', name='Vente / Stop',
+                            marker=dict(symbol='triangle-down', size=8, color='#f97316')
+                        ))
+                fig_perf.update_layout(height=500, template="plotly_dark", title=f"Évolution du Portefeuille (Données de Test — {bt_profile})", yaxis_title="Valeur en $")
+                st.plotly_chart(fig_perf, use_container_width=True)
+
+                # --- Diagnostic visuel des Probabilités IA (Amélioration #3) ---
+                if 'Prob' in bt_df.columns:
+                    probs_pct = bt_df['Prob'] * 100.0
+                    st.markdown("#### 🧠 Diagnostic du Signal IA : Probabilités vs Seuils & Exposition")
+                    st.caption(
+                        f"Probabilités IA sur la période de test — Min : **{probs_pct.min():.1f}%** · "
+                        f"Médiane : **{probs_pct.median():.1f}%** · Max : **{probs_pct.max():.1f}%** · "
+                        f"Trades exécutés : **{len(trades_list)}**"
+                    )
+                    fig_prob = make_subplots(specs=[[{"secondary_y": True}]])
+                    fig_prob.add_trace(
+                        go.Scatter(
+                            x=bt_df.index, y=probs_pct, name="Probabilité IA (%)",
+                            line=dict(color="#60a5fa", width=1.6)
+                        ),
+                        secondary_y=False,
+                    )
+                    if 'Entry_Threshold' in bt_df.columns:
+                        fig_prob.add_trace(
+                            go.Scatter(
+                                x=bt_df.index, y=bt_df['Entry_Threshold'] * 100.0,
+                                name="Seuil Achat (%)", line=dict(color="#22c55e", width=1.2, dash="dot")
+                            ),
+                            secondary_y=False,
+                        )
+                    if 'Exit_Threshold' in bt_df.columns:
+                        fig_prob.add_trace(
+                            go.Scatter(
+                                x=bt_df.index, y=bt_df['Exit_Threshold'] * 100.0,
+                                name="Seuil Vente (%)", line=dict(color="#ef4444", width=1.2, dash="dot")
+                            ),
+                            secondary_y=False,
+                        )
+                    if 'Invested' in bt_df.columns:
+                        fig_prob.add_trace(
+                            go.Scatter(
+                                x=bt_df.index, y=bt_df['Invested'],
+                                name="En position (1=Oui, 0=Cash)",
+                                fill="tozeroy",
+                                line=dict(color="rgba(34, 197, 94, 0.25)", width=0),
+                                fillcolor="rgba(34, 197, 94, 0.16)",
+                            ),
+                            secondary_y=True,
+                        )
+                        fig_prob.update_yaxes(title_text="Investi", range=[0, 1.15], showgrid=False, secondary_y=True)
+                    fig_prob.update_yaxes(title_text="Probabilité (%)", range=[0, 100], secondary_y=False)
+                    fig_prob.update_layout(height=280, template="plotly_dark", margin=dict(t=25, b=20), hovermode="x unified")
+                    st.plotly_chart(fig_prob, use_container_width=True)
+
+                st.subheader("📉 Larmes Quantitatives (Tearsheet)")
                 
-            st.divider()
-            st.subheader("🎲 Simulation de Monte Carlo (Value at Risk)")
-            st.markdown("Projection probabiliste sur 30 jours (1000 scénarios) pour mesurer le risque extrême.")
-            
-            # Paramètres
-            days_to_simulate = 30
-            num_simulations = 1000
-            
-            # Calcul de la dérive (drift) et de la volatilité de la stratégie
-            strat_returns = bt_df['Strategy_Return'].dropna()
-            mu = strat_returns.mean()
-            sigma = strat_returns.std()
-            
-            # Génération des chemins aléatoires
-            last_price = bt_df['Port_Strategy'].iloc[-1]
-            simulation_df = pd.DataFrame()
-            
-            # Numpy vectorization pour plus de rapidité (au lieu d'une boucle lente)
-            daily_returns = np.random.normal(mu, sigma, (days_to_simulate, num_simulations))
-            price_paths = np.zeros_like(daily_returns)
-            price_paths[0] = last_price
-            for t in range(1, days_to_simulate):
-                price_paths[t] = price_paths[t-1] * (1 + daily_returns[t])
+                final_strategy = bt_df['Port_Strategy'].iloc[-1]
+                final_market = bt_df['Port_Market'].iloc[-1]
+                profit_strategy = final_strategy - initial_capital
+                profit_market = final_market - initial_capital
+                diff_profit = profit_strategy - profit_market
                 
-            simulation_df = pd.DataFrame(price_paths)
-            
-            # Affichage graphique (on prend un échantillon de 100 courbes pour ne pas surcharger)
-            fig_mc = go.Figure()
-            for x in range(100):
-                fig_mc.add_trace(go.Scatter(y=simulation_df[x], mode='lines', line=dict(width=1, color='rgba(0, 255, 0, 0.05)')))
-            fig_mc.update_layout(height=400, template="plotly_dark", title="100 Scénarios de Monte Carlo", showlegend=False)
-            st.plotly_chart(fig_mc, use_container_width=True)
-            
-            # Calcul de la VaR (Value at Risk à 95%)
-            final_prices = simulation_df.iloc[-1]
-            var_95 = np.percentile(final_prices, 5) # Le 5ème centile pire
-            perte_potentielle = last_price - var_95
-            
-            st.error(f"⚠️ **Value at Risk (VaR 95%) sur 1 mois** : Dans 95% des cas, la valeur du portefeuille ne chutera pas en dessous de **{var_95:,.2f} $**.")
-            st.info(f"Pire perte estimée sur 30 jours : **-{perte_potentielle:,.2f} $**")
+                m1, m2, m3, m4, m5 = st.columns(5)
+                m1.metric("Capital Final", f"{final_strategy:,.2f} $", delta=f"{profit_strategy:+,.2f} $")
+                m2.metric("Win Rate", f"{adv.get('Win Rate', 0)*100:.1f}%")
+                m3.metric("Max Drawdown", f"{adv.get('Max Drawdown', 0)*100:.2f}%")
+                m4.metric("Sharpe", f"{adv.get('Sharpe Ratio', 0):.2f}")
+                if diff_profit > 0:
+                    m5.metric("Alpha", f"+{diff_profit:,.2f} $", delta="IA bat le marché", delta_color="normal")
+                else:
+                    m5.metric("Alpha", f"{diff_profit:,.2f} $", delta="Marché bat l'IA", delta_color="inverse")
+                    
+                st.divider()
+                t1, t2, t3, t4, t5 = st.columns(5)
+                t1.metric("CAGR", f"{adv.get('CAGR', 0)*100:.2f}%", help="Taux de croissance annuel composé de la stratégie.")
+                t2.metric("Profit Factor", f"{adv.get('Profit Factor', 0):.2f}", help="Ratio Gains bruts / Pertes brutes (> 1.5 recommandé).")
+                t3.metric("Calmar Ratio", f"{adv.get('Calmar Ratio', 0):.2f}", help="CAGR / |Max Drawdown|.")
+                t4.metric("Exposition", f"{adv.get('Exposure %', 0)*100:.1f}%", help="Pourcentage du temps passé investi sur le marché.")
+                t5.metric("Sharpe Buy & Hold", f"{adv.get('Market Sharpe Ratio', 0):.2f}", help="Sharpe du marché sur la même période de test.")
+
+                st.divider()
+                n1, n2, n3 = st.columns(3)
+                var_pct = adv.get('VaR (95%)', 0) * 100
+                cvar_pct = adv.get('CVaR', 0) * 100
+                prob_ruin = adv.get('Probabilité de Ruine', 0) * 100
+                n1.metric("VaR Historique (95%)", f"{var_pct:.2f}%", help="Perte maximale journalière dans 95% des cas.")
+                n2.metric("CVaR (Expected Shortfall)", f"{cvar_pct:.2f}%", help="Perte moyenne lorsque la VaR est dépassée (Risque extrême).")
+                n3.metric("Probabilité de Ruine (MC)", f"{prob_ruin:.2f}%", help="Probabilité de perdre 20% du capital (Bootstrap Monte Carlo).")
+
+                # --- Journal détaillé des Trades Simulés (Amélioration #3) ---
+                with st.expander(f"📋 Journal des Trades Simulés ({len(trades_list)} opérations)", expanded=False):
+                    if not trades_list:
+                        st.info("Aucun trade clôturé sur cette simulation (vérifiez les seuils sur le graphique de Probabilité IA ci-dessus).")
+                    else:
+                        trades_df = pd.DataFrame(trades_list)
+                        reasons_counts = trades_df['reason'].value_counts()
+                        st.caption("Répartition des sorties : " + " · ".join(f"**{r}** ({cnt})" for r, cnt in reasons_counts.items()))
+                        disp_df = pd.DataFrame({
+                            "Entrée": pd.to_datetime(trades_df['entry_date']).dt.strftime('%Y-%m-%d'),
+                            "Sortie": pd.to_datetime(trades_df['exit_date']).dt.strftime('%Y-%m-%d'),
+                            "Prix Entrée ($)": trades_df['entry_price'].round(2),
+                            "Prix Sortie ($)": trades_df['exit_price'].round(2),
+                            "Durée (j)": trades_df['duration_days'].astype(int),
+                            "PnL ($)": trades_df['pnl'].round(2),
+                            "PnL (%)": (trades_df['pnl_pct'] * 100.0).round(2),
+                            "Motif": trades_df['reason'],
+                        })
+                        st.dataframe(disp_df, use_container_width=True, hide_index=True)
+                    
+                st.divider()
+                st.subheader("🎲 Simulation de Monte Carlo (Value at Risk)")
+                st.markdown("Projection probabiliste sur 30 jours (1000 scénarios) pour mesurer le risque extrême.")
+                
+                # Paramètres
+                days_to_simulate = 30
+                num_simulations = 1000
+                
+                # Calcul de la dérive (drift) et de la volatilité de la stratégie
+                strat_returns = bt_df['Strategy_Return'].dropna()
+                mu = strat_returns.mean()
+                sigma = strat_returns.std()
+                
+                # Génération des chemins aléatoires
+                last_price = bt_df['Port_Strategy'].iloc[-1]
+                simulation_df = pd.DataFrame()
+                
+                # Numpy vectorization pour plus de rapidité (au lieu d'une boucle lente)
+                daily_returns = np.random.normal(mu, sigma, (days_to_simulate, num_simulations))
+                price_paths = np.zeros_like(daily_returns)
+                price_paths[0] = last_price
+                for t in range(1, days_to_simulate):
+                    price_paths[t] = price_paths[t-1] * (1 + daily_returns[t])
+                    
+                simulation_df = pd.DataFrame(price_paths)
+                
+                # Affichage graphique (on prend un échantillon de 100 courbes pour ne pas surcharger)
+                fig_mc = go.Figure()
+                for x in range(100):
+                    fig_mc.add_trace(go.Scatter(y=simulation_df[x], mode='lines', line=dict(width=1, color='rgba(0, 255, 0, 0.05)')))
+                fig_mc.update_layout(height=400, template="plotly_dark", title="100 Scénarios de Monte Carlo", showlegend=False)
+                st.plotly_chart(fig_mc, use_container_width=True)
+                
+                # Calcul de la VaR (Value at Risk à 95%)
+                final_prices = simulation_df.iloc[-1]
+                var_95 = np.percentile(final_prices, 5) # Le 5ème centile pire
+                perte_potentielle = last_price - var_95
+                
+                st.error(f"⚠️ **Value at Risk (VaR 95%) sur 1 mois** : Dans 95% des cas, la valeur du portefeuille ne chutera pas en dessous de **{var_95:,.2f} $**.")
+                st.info(f"Pire perte estimée sur 30 jours : **-{perte_potentielle:,.2f} $**")
         else:
             st.info("Entraînez le modèle pour voir les performances de backtest.")
 

@@ -1310,14 +1310,27 @@ class MLTrader:
         use_breakeven_stop=True, use_trailing_stop=False,
         use_regime_filters=False, use_vol_sizing=False,
         risk_per_trade_pct=0.02,
-        entry_threshold=0.55, exit_threshold=0.45
+        entry_threshold=0.55, exit_threshold=0.45,
+        use_adaptive_thresholds=False,
+        adaptive_entry_margin=0.03,
+        adaptive_exit_margin=0.04,
+        take_profit_pct=0.0,
+        stop_loss_pct=0.0,
+        trailing_stop_pct=0.0,
+        trailing_atr_mult=2.0,
+        use_partial_take_profit=False,
+        partial_take_profit_pct=3.0,
+        partial_take_profit_ratio=0.45,
+        cash_yield_annual=0.0,
+        mutate_state=True
     ):
         """
         Moteur de Backtest Événementiel Strictement Causal :
         - Exécution à l'Open du signal de la veille (i-1) — zéro look-ahead bias.
         - Coupe-circuit Macro VIX > 30 basé sur VIX(i-1) (connu avant l'Open du jour i).
         - Aucune ré-entrée le même jour après une sortie / stop.
-        - Mise à jour Breakeven & Trailing Stop (Chandelier Exit) en fin de séance pour effet dès i+1.
+        - Mise à jour Breakeven & Trailing Stop (Chandelier Exit ou % serré) en fin de séance pour effet dès i+1.
+        - Seuils adaptatifs causaux (Train_Base_Rate ou médiane expansive passée), TP partiel, SL/TP % et rendement cash optionnels.
         - Commissions d'entrée et de sortie exactes, Position Sizing ATR/Vol et filtres de régime optionnels.
         """
         test_data = test_data.copy()
@@ -1327,6 +1340,7 @@ class MLTrader:
         portfolio_values = []
         daily_returns = []
         invested_flags = []
+        trade_events = [""] * len(test_data)
         last_val = float(initial_capital)
 
         has_open = 'Open' in test_data.columns
@@ -1336,21 +1350,53 @@ class MLTrader:
         has_sma200 = 'SMA_200' in test_data.columns
         has_rsi = 'RSI' in test_data.columns
 
-        # 1. Hystérésis de Probabilité (seuils paramétrables)
+        # 1. Seuils & Hystérésis de Probabilité (fixes ou adaptatifs strictement causaux)
+        probs = np.asarray(
+            test_data['Prob'].values if 'Prob' in test_data.columns else [0.5] * len(test_data),
+            dtype=float
+        )
+        n_rows = len(probs)
+        if use_adaptive_thresholds and n_rows > 0:
+            if 'Train_Base_Rate' in test_data.columns and test_data['Train_Base_Rate'].notna().any():
+                base_rates = test_data['Train_Base_Rate'].ffill().bfill().fillna(float(entry_threshold)).values.astype(float)
+            else:
+                # Fallback strictement causal basé uniquement sur les probabilités passées (t-1 et avant)
+                causal_med = pd.Series(probs).shift(1).expanding(min_periods=20).median()
+                base_rates = causal_med.values.astype(float)
+
+            eff_entry = np.empty(n_rows, dtype=float)
+            eff_exit = np.empty(n_rows, dtype=float)
+            for idx in range(n_rows):
+                br = base_rates[idx]
+                if np.isnan(br) or not np.isfinite(br):
+                    eff_entry[idx] = float(entry_threshold)
+                    eff_exit[idx] = float(exit_threshold)
+                else:
+                    e_val = float(np.clip(br + float(adaptive_entry_margin), 0.35, 0.65))
+                    x_val = float(np.clip(br - float(adaptive_exit_margin), 0.25, e_val - 0.04))
+                    eff_entry[idx] = e_val
+                    eff_exit[idx] = x_val
+        else:
+            eff_entry = np.full(n_rows, float(entry_threshold), dtype=float)
+            eff_exit = np.full(n_rows, float(exit_threshold), dtype=float)
+
         signals = []
         curr_sig = 0
-        probs = test_data['Prob'].values if 'Prob' in test_data.columns else [0.5] * len(test_data)
-        for p in probs:
-            if p > entry_threshold:
+        for idx, p in enumerate(probs):
+            if p > eff_entry[idx]:
                 curr_sig = 1
-            elif p < exit_threshold:
+            elif p < eff_exit[idx]:
                 curr_sig = 0
             signals.append(curr_sig)
         test_data['Signal'] = signals
+        test_data['Entry_Threshold'] = eff_entry
+        test_data['Exit_Threshold'] = eff_exit
 
         # Coupe-circuit Macro VIX sur le signal de fin de journée (appliqué le lendemain à l'Open)
         if has_vix:
             test_data.loc[test_data['VIX'] > 30, 'Signal'] = 0
+
+        daily_cash_rate = ((1.0 + float(cash_yield_annual)) ** (1.0 / 252.0) - 1.0) if cash_yield_annual > 0 else 0.0
 
         closed_trades = []
         entry_price = 0.0
@@ -1361,14 +1407,19 @@ class MLTrader:
         current_sl = 0.0
         current_tp = 0.0
         highest_since_entry = 0.0
+        partial_tp_done = False
 
         for i in range(len(test_data)):
+            if i > 0 and daily_cash_rate > 0.0 and cash > 0.0:
+                cash *= (1.0 + daily_cash_rate)
+
             row = test_data.iloc[i]
             prev_row = test_data.iloc[i - 1] if i > 0 else None
             date = test_data.index[i]
 
             # Décisions strictement issues de la veille (i-1)
             raw_signal = 0 if i == 0 else int(test_data['Signal'].iloc[i - 1])
+            prev_exit_thr = float(eff_exit[i - 1]) if i > 0 else float(eff_exit[0]) if n_rows > 0 else float(exit_threshold)
             prev_vix = float(prev_row['VIX']) if (prev_row is not None and has_vix and not pd.isna(prev_row['VIX'])) else 18.0
             current_open = float(row['Open']) if has_open else float(row['Close'])
             current_close = float(row['Close'])
@@ -1388,30 +1439,37 @@ class MLTrader:
             if shares > 0:
                 exit_price = None
                 exit_reason = None
+                pct_tp_price = entry_price * (1.0 + float(take_profit_pct) / 100.0) if (take_profit_pct > 0 and entry_price > 0) else 0.0
 
                 # A. Coupe-circuit Macro VIX > 30 connu avant l'ouverture (VIX de la veille i-1)
                 if has_vix and prev_vix > 30:
                     exit_price = current_open * (1.0 - slippage_rate)
                     exit_reason = "VIX > 30 (Circuit Breaker)"
-                # B. Signal ML inversé connu avant l'ouverture (Prob(i-1) < 0.45)
+                # B. Signal ML inversé connu avant l'ouverture (Prob(i-1) < Exit_Threshold)
                 elif raw_signal == 0:
                     exit_price = current_open * (1.0 - slippage_rate)
-                    exit_reason = "Signal Exit (< 0.45)"
-                # C. Stop-Loss / Breakeven / Trailing Stop ATR touché en séance (niveaux fixés avant séance)
-                elif use_atr_stops and current_low <= current_sl:
+                    exit_reason = f"Signal Exit (< {prev_exit_thr*100:.0f}%)"
+                # C. Stop-Loss / Breakeven / Trailing Stop touché en séance (niveaux fixés avant séance)
+                elif (use_atr_stops or stop_loss_pct > 0 or use_trailing_stop) and current_sl > 0 and current_low <= current_sl:
                     exit_price = min(current_open, current_sl) * (1.0 - slippage_rate)
                     if use_trailing_stop and current_sl > entry_price:
-                        exit_reason = "Trailing Stop ATR (Chandelier)"
+                        exit_reason = f"Trailing Stop ({trailing_stop_pct:.1f}%)" if trailing_stop_pct > 0 else "Trailing Stop ATR (Chandelier)"
                     elif current_sl >= entry_price:
                         exit_reason = "Breakeven Stop (0 Risque)"
+                    elif stop_loss_pct > 0 and not use_atr_stops:
+                        exit_reason = f"Stop Loss (-{stop_loss_pct:.1f}%)"
                     else:
                         exit_reason = f"Stop Loss ({atr_sl_mult:.1f} ATR)"
-                # D. Take-Profit ATR fixe (uniquement si Trailing Stop non activé)
-                elif use_atr_stops and (not use_trailing_stop) and current_high >= current_tp:
+                # D. Take-Profit % fixe (style Autopilot)
+                elif take_profit_pct > 0 and pct_tp_price > 0 and current_high >= pct_tp_price:
+                    exit_price = max(current_open, pct_tp_price) * (1.0 - slippage_rate)
+                    exit_reason = f"Take Profit (+{take_profit_pct:.1f}%)"
+                # E. Take-Profit ATR fixe (uniquement si Trailing Stop non activé)
+                elif use_atr_stops and (not use_trailing_stop) and current_tp > 0 and current_high >= current_tp:
                     exit_price = max(current_open, current_tp) * (1.0 - slippage_rate)
                     exit_reason = f"Take Profit ({atr_tp_mult:.1f} ATR)"
 
-                # Exécution de la sortie
+                # Exécution de la sortie totale
                 if exit_price is not None:
                     proceeds = shares * exit_price
                     exit_commission = proceeds * commission_rate
@@ -1443,15 +1501,65 @@ class MLTrader:
                     current_sl = 0.0
                     current_tp = 0.0
                     highest_since_entry = 0.0
+                    partial_tp_done = False
                     exited_today = True
+                    trade_events[i] = "SELL"
                 else:
+                    # F. Prise de Profit Partielle (sécurise une fraction et remonte SL au PRU)
+                    if (
+                        use_partial_take_profit
+                        and (not partial_tp_done)
+                        and partial_take_profit_pct > 0
+                        and 0.0 < float(partial_take_profit_ratio) < 1.0
+                        and entry_price > 0
+                    ):
+                        ptp_target = entry_price * (1.0 + float(partial_take_profit_pct) / 100.0)
+                        if current_high >= ptp_target:
+                            ptp_exec = max(current_open, ptp_target) * (1.0 - slippage_rate)
+                            ratio = float(partial_take_profit_ratio)
+                            sell_qty = shares * ratio
+                            if sell_qty > 0:
+                                proceeds = sell_qty * ptp_exec
+                                exit_comm = proceeds * commission_rate
+                                cash += proceeds - exit_comm
+                                part_entry_comm = entry_commission * ratio
+                                cost_basis = (entry_price * sell_qty) + part_entry_comm
+                                pnl = (proceeds - exit_comm) - cost_basis
+                                pnl_pct = pnl / cost_basis if cost_basis > 0 else 0.0
+                                diff = date - entry_date if entry_date is not None else None
+                                duration = diff.days if hasattr(diff, 'days') else max(1, i - (entry_index if entry_index is not None else i - 1))
+
+                                closed_trades.append({
+                                    'entry_date': entry_date,
+                                    'exit_date': date,
+                                    'entry_price': entry_price,
+                                    'exit_price': ptp_exec,
+                                    'shares': sell_qty,
+                                    'pnl': pnl,
+                                    'pnl_pct': pnl_pct,
+                                    'reason': f"TP Partiel (+{partial_take_profit_pct:.1f}% · {int(round(ratio*100))}%)",
+                                    'duration_days': duration
+                                })
+                                shares -= sell_qty
+                                entry_commission -= part_entry_comm
+                                partial_tp_done = True
+                                current_sl = max(current_sl, entry_price)
+                                trade_events[i] = "PARTIAL_TP"
+
                     # Mise à jour causale en FIN de séance (effective dès la séance suivante i+1)
                     highest_since_entry = max(highest_since_entry, current_high)
                     if use_atr_stops and use_breakeven_stop and highest_since_entry >= entry_price + (atr_sl_mult * entry_atr):
                         current_sl = max(current_sl, entry_price)
-                    if use_atr_stops and use_trailing_stop and highest_since_entry >= entry_price + (atr_sl_mult * entry_atr):
-                        chandelier_sl = highest_since_entry - (2.0 * entry_atr)
-                        current_sl = max(current_sl, chandelier_sl)
+                    if use_trailing_stop:
+                        if trailing_stop_pct > 0:
+                            if highest_since_entry > entry_price:
+                                tsl_candidates = [highest_since_entry * (1.0 - float(trailing_stop_pct) / 100.0)]
+                                if use_atr_stops and trailing_atr_mult > 0:
+                                    tsl_candidates.append(highest_since_entry - (float(trailing_atr_mult) * entry_atr))
+                                current_sl = max(current_sl, max(tsl_candidates))
+                        elif use_atr_stops and highest_since_entry >= entry_price + (atr_sl_mult * entry_atr):
+                            chandelier_sl = highest_since_entry - (float(trailing_atr_mult) * entry_atr)
+                            current_sl = max(current_sl, chandelier_sl)
 
             # --- VÉRIFICATION DES NOUVEAUX ACHATS (jamais le même jour qu'une sortie) ---
             if raw_signal == 1 and shares == 0 and not exited_today:
@@ -1486,9 +1594,16 @@ class MLTrader:
                         entry_atr = prev_atr
                         entry_date = date
                         entry_index = i
+                        partial_tp_done = False
                         highest_since_entry = max(current_high, entry_price)
-                        current_sl = entry_price - (atr_sl_mult * entry_atr)
-                        current_tp = entry_price + (atr_tp_mult * entry_atr)
+                        sl_candidates = []
+                        if use_atr_stops:
+                            sl_candidates.append(entry_price - (atr_sl_mult * entry_atr))
+                        if stop_loss_pct > 0:
+                            sl_candidates.append(entry_price * (1.0 - float(stop_loss_pct) / 100.0))
+                        current_sl = max(sl_candidates) if sl_candidates else 0.0
+                        current_tp = entry_price + (atr_tp_mult * entry_atr) if use_atr_stops else 0.0
+                        trade_events[i] = "BUY"
 
             # Évaluation Mark-to-Market de fin de séance
             current_val = cash + (shares * current_close)
@@ -1501,13 +1616,30 @@ class MLTrader:
         test_data['Event_Portfolio_Value'] = portfolio_values
         test_data['Strategy_Return'] = daily_returns
         test_data['Invested'] = invested_flags
+        test_data['Trade_Event'] = trade_events
         test_data['Cum_Strategy_Return'] = test_data['Event_Portfolio_Value'] / initial_capital
         first_close = float(test_data['Close'].iloc[0]) if len(test_data) > 0 and float(test_data['Close'].iloc[0]) > 0 else 1.0
         test_data['Cum_Market_Return'] = test_data['Close'] / first_close
 
-        self.closed_trades = closed_trades
-        self.calculate_advanced_metrics(test_data, closed_trades)
+        if mutate_state:
+            self.closed_trades = closed_trades
+            self.calculate_advanced_metrics(test_data, closed_trades)
         return test_data
+
+    def simulate_backtest(self, test_data=None, **kwargs):
+        """
+        Re-simule le backtest sur des prédictions déjà calculées sans modifier l'état
+        du modèle entraîné ni ses métriques WFA de référence.
+        Retourne (bt_df, metrics, closed_trades).
+        """
+        df_src = test_data if test_data is not None else self.backtest_results
+        if df_src is None or len(df_src) == 0:
+            return pd.DataFrame(), {}, []
+        sim_trader = MLTrader()
+        sim_kwargs = dict(kwargs)
+        sim_kwargs['mutate_state'] = True
+        bt_df = sim_trader.run_event_driven_backtest(df_src.copy(), **sim_kwargs)
+        return bt_df, dict(sim_trader.advanced_metrics), list(sim_trader.closed_trades)
 
     def train(
         self, data, optimize=False, use_wfa=False,
@@ -1562,6 +1694,7 @@ class MLTrader:
             test_data = valid_train.iloc[split:].copy()
             clean_test = test_data[features]
             test_data['Prob'] = eval_model.predict_proba(clean_test)[:, 1]
+            test_data['Train_Base_Rate'] = float(np.mean(y_train)) if len(y_train) > 0 else 0.5
             test_data = self.run_event_driven_backtest(
                 test_data,
                 use_trailing_stop=use_trailing_stop,
@@ -1645,6 +1778,7 @@ class MLTrader:
 
                 test_slice = valid_train[mask_test].copy()
                 test_slice['Prob'] = prob
+                test_slice['Train_Base_Rate'] = float(np.mean(y_tr)) if len(y_tr) > 0 else 0.5
                 all_test_data.append(test_slice)
 
                 y_test_all.extend(y_te_slice.values)
