@@ -196,23 +196,23 @@ class AutoTraderConfig:
     # Cadence et capacité du portefeuille
     scan_interval_sec: int = 3600
     max_open_positions: int = 10
-    position_size_pct: float = 15.0
+    position_size_pct: float = 12.0
     min_cash_reserve_pct: float = 10.0
     # Seuils de décision IA (consomment la prédiction du modèle sans toucher aux stratégies)
     min_buy_prob: float = 0.52
-    sell_prob_threshold: float = 0.50
+    sell_prob_threshold: float = 0.45
     # Critères de rentabilité et gestion dynamique du risque
-    take_profit_pct: float = 3.0
+    take_profit_pct: float = 6.0
     stop_loss_pct: float = 4.0
     use_live_intraday_price: bool = True
     use_atr_stops: bool = True
     use_trailing_stop: bool = True
-    trailing_atr_mult: float = 1.25
-    trailing_stop_pct: float = 1.5
+    trailing_atr_mult: float = 2.0
+    trailing_stop_pct: float = 3.0
     use_breakeven_stop: bool = True
     use_partial_take_profit: bool = True
-    partial_take_profit_pct: float = 1.5
-    partial_take_profit_ratio: float = 0.50
+    partial_take_profit_pct: float = 3.0
+    partial_take_profit_ratio: float = 0.45
     # Filtres de protection & coupe-circuits institutionnels
     use_vix_breaker: bool = True
     vix_max_threshold: float = 30.0
@@ -220,13 +220,13 @@ class AutoTraderConfig:
     use_sma200_filter: bool = False
     # Point 1 : Filtre Qualité WFA (n'achète que les modèles rentables en apprentissage)
     use_wfa_quality_filter: bool = True
-    min_wfa_profit_factor: float = 0.90
-    min_wfa_sharpe: float = 0.0
+    min_wfa_profit_factor: float = 1.05
+    min_wfa_sharpe: float = 0.20
     # Point 2 : Sizing adaptatif au régime de marché (SPY & VIX)
     use_adaptive_regime_sizing: bool = True
     defensive_size_multiplier: float = 0.50
     max_drawdown_pct: float = 12.0
-    cooldown_sec: int = 3600
+    cooldown_sec: int = 21600
     # Mode simulation (Dry-Run) vs Paper Trading réel (portfolio.json)
     dry_run: bool = False
     # Paramètres de données / apprentissage (informatifs pour cohérence)

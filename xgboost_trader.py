@@ -711,6 +711,7 @@ def run_single_mode(ticker, period, interval, initial_capital, optimize_model, u
                             "Miroir Autopilot",
                             "Personnalisé",
                         ],
+                        index=2,
                         horizontal=True,
                         key=f"bt_lab_profile_{ticker}",
                         help="Re-simule uniquement le backtest sur les prédictions de test déjà calculées, sans modifier le modèle ni le robot réel.",
@@ -2741,7 +2742,11 @@ def _render_technical_inspector_body(universe_symbols=None, period="5y", interva
     if only_good_wfa and "PF WFA" in df_view:
         df_view = df_view[df_view["PF WFA"].fillna(0) >= 1.0]
 
-    tab_tbl, tab_chart = st.tabs(["📋 Tableau Complet des Indicateurs", "📊 Carte RSI vs Probabilité IA & Bollinger"])
+    tab_tbl, tab_expert, tab_chart = st.tabs([
+        "📋 Tableau Complet des Indicateurs",
+        "📈 Graphiques Expert (Sélection d'Indicateurs)",
+        "📊 Carte RSI vs Probabilité IA & Bollinger",
+    ])
 
     with tab_tbl:
         if not df_view.empty:
@@ -2781,6 +2786,481 @@ def _render_technical_inspector_body(universe_symbols=None, period="5y", interva
             )
         else:
             st.warning("Aucune action ne correspond aux filtres sélectionnés.")
+
+    with tab_expert:
+        if df_view.empty:
+            st.warning("Aucune action ne correspond aux filtres sélectionnés.")
+        else:
+            exp_mode = st.radio(
+                "Mode de visualisation Expert",
+                [
+                    "📊 Comparaison Multi-Actions (Tableau)",
+                    "🕯️ Historique Détaillé d'une Action (Courbes & Oscillateurs)",
+                ],
+                horizontal=True,
+                key="tech_insp_exp_mode",
+            )
+
+            if exp_mode == "📊 Comparaison Multi-Actions (Tableau)":
+                excluded_cols = {"Symbole", "Nom", "Tendance SMA200", "Zone RSI", "Cours ($)"}
+                avail_inds = [
+                    col for col in df_view.columns
+                    if col not in excluded_cols
+                    and pd.api.types.is_numeric_dtype(df_view[col])
+                    and df_view[col].notna().any()
+                ]
+                avail_syms = df_view["Symbole"].astype(str).tolist()
+                default_syms = avail_syms[:15]
+                default_inds = [
+                    c for c in ["RSI (14)", "Écart SMA200 (%)", "ADX (14)", "Prob. Achat (%)"]
+                    if c in avail_inds
+                ][:4]
+                if not default_inds and avail_inds:
+                    default_inds = avail_inds[:3]
+
+                ec1, ec2 = st.columns(2)
+                sel_syms = ec1.multiselect(
+                    "Actions à comparer",
+                    options=avail_syms,
+                    default=default_syms,
+                    key="tech_insp_exp_syms",
+                )
+                sel_inds = ec2.multiselect(
+                    "Indicateurs à tracer",
+                    options=avail_inds,
+                    default=default_inds,
+                    key="tech_insp_exp_inds",
+                )
+                chart_type = st.radio(
+                    "Type de graphique Expert",
+                    [
+                        "Barres par indicateur",
+                        "Radar Normalisé (0–100)",
+                        "Nuage 2D Personnalisé (X / Y / Couleur)",
+                    ],
+                    horizontal=True,
+                    key="tech_insp_exp_chart_type",
+                )
+
+                sel_df = df_view[df_view["Symbole"].astype(str).isin(sel_syms)].copy()
+                if sel_df.empty:
+                    st.info("Sélectionnez au moins une action pour afficher les graphiques.")
+                elif chart_type == "Barres par indicateur":
+                    if not sel_inds:
+                        st.info("Sélectionnez au moins un indicateur à tracer.")
+                    else:
+                        n_inds = len(sel_inds)
+                        v_space = min(0.08, 0.4 / max(n_inds - 1, 1)) if n_inds > 1 else 0.05
+                        fig_bars = make_subplots(
+                            rows=n_inds,
+                            cols=1,
+                            shared_xaxes=True,
+                            vertical_spacing=v_space,
+                            subplot_titles=sel_inds,
+                        )
+                        ref_thresholds = {
+                            "RSI (14)": [(30.0, "#00ff88", "Survente 30"), (75.0, "#ff4b4b", "Surachat 75")],
+                            "Écart SMA200 (%)": [(0.0, "#94a3b8", "0%")],
+                            "Écart SMA50 (%)": [(0.0, "#94a3b8", "0%")],
+                            "Écart SMA20 (%)": [(0.0, "#94a3b8", "0%")],
+                            "MACD Hist": [(0.0, "#94a3b8", "0")],
+                            "DI Diff (+DI/-DI)": [(0.0, "#94a3b8", "0")],
+                            "CMF (20)": [(0.0, "#94a3b8", "0")],
+                            "RS vs SPY 20j (%)": [(0.0, "#94a3b8", "0%")],
+                            "Sharpe WFA": [(0.0, "#94a3b8", "0")],
+                            "ADX (14)": [(25.0, "#f59e0b", "Tendance 25")],
+                            "Prob. Achat (%)": [(52.0, "#00d2ff", "Seuil 52%")],
+                            "PF WFA": [(1.0, "#f59e0b", "PF 1.0")],
+                            "Volume Ratio": [(1.0, "#94a3b8", "1.0x")],
+                            "BB Width (%)": [(6.0, "#00d2ff", "Squeeze 6%")],
+                        }
+                        x_syms = sel_df["Symbole"].astype(str).tolist()
+                        for r_idx, ind_col in enumerate(sel_inds, start=1):
+                            vals = pd.to_numeric(sel_df[ind_col], errors="coerce")
+                            if ind_col == "RSI (14)":
+                                bar_colors = [
+                                    "#ff4b4b" if (pd.notna(v) and v > 75) else ("#00ff88" if (pd.notna(v) and v < 30) else "#00d2ff")
+                                    for v in vals
+                                ]
+                            elif ind_col in ("Prob. Achat (%)", "PF WFA", "ADX (14)", "Volume Ratio"):
+                                thr_c = 52.0 if ind_col == "Prob. Achat (%)" else (1.0 if ind_col in ("PF WFA", "Volume Ratio") else 25.0)
+                                bar_colors = ["#00ff88" if (pd.notna(v) and v >= thr_c) else "#64748b" for v in vals]
+                            else:
+                                bar_colors = [
+                                    "#00ff88" if (pd.notna(v) and v > 0) else ("#ff4b4b" if (pd.notna(v) and v < 0) else "#00d2ff")
+                                    for v in vals
+                                ]
+                            fig_bars.add_trace(
+                                go.Bar(
+                                    name=ind_col,
+                                    x=x_syms,
+                                    y=vals,
+                                    marker_color=bar_colors,
+                                    text=[f"{v:.2f}" if pd.notna(v) else "N/A" for v in vals],
+                                    textposition="outside",
+                                    showlegend=False,
+                                ),
+                                row=r_idx,
+                                col=1,
+                            )
+                            for thr_val, thr_col, thr_lbl in ref_thresholds.get(ind_col, []):
+                                fig_bars.add_hline(
+                                    y=thr_val,
+                                    line_dash="dash",
+                                    line_color=thr_col,
+                                    annotation_text=thr_lbl,
+                                    row=r_idx,
+                                    col=1,
+                                )
+                        fig_bars.update_layout(
+                            title="Comparaison Multi-Actions par Indicateur Sélectionné",
+                            template="plotly_dark",
+                            height=max(340, 230 * n_inds),
+                            margin=dict(t=55, b=40),
+                        )
+                        st.plotly_chart(fig_bars, use_container_width=True)
+
+                elif chart_type == "Radar Normalisé (0–100)":
+                    if len(sel_inds) < 3:
+                        st.warning("Sélectionnez au moins **3 indicateurs** pour tracer le Radar Normalisé (0–100).")
+                    else:
+                        if len(sel_df) > 10:
+                            st.info("Affichage limité aux 10 premières actions sélectionnées pour garder le radar lisible.")
+                            radar_df = sel_df.head(10).copy()
+                        else:
+                            radar_df = sel_df.copy()
+                        norm_df = pd.DataFrame(index=radar_df.index)
+                        for col in sel_inds:
+                            s = pd.to_numeric(radar_df[col], errors="coerce")
+                            vmin, vmax = s.min(), s.max()
+                            if pd.isna(vmin) or pd.isna(vmax):
+                                norm_df[col] = 0.0
+                            elif vmax == vmin:
+                                norm_df[col] = 50.0
+                            else:
+                                norm_df[col] = ((s - vmin) / (vmax - vmin) * 100.0).fillna(0.0)
+
+                        fig_rad = go.Figure()
+                        theta_cols = sel_inds + [sel_inds[0]]
+                        for idx_row, row_r in radar_df.iterrows():
+                            r_vals = [float(norm_df.loc[idx_row, c]) for c in sel_inds]
+                            r_vals.append(r_vals[0])
+                            fig_rad.add_trace(go.Scatterpolar(
+                                r=r_vals,
+                                theta=theta_cols,
+                                fill="toself",
+                                name=str(row_r["Symbole"]),
+                            ))
+                        fig_rad.update_layout(
+                            title="Profil Technique Multi-Actions (Normalisé 0–100)",
+                            polar=dict(radialaxis=dict(visible=True, range=[0, 100])),
+                            template="plotly_dark",
+                            height=480,
+                        )
+                        st.plotly_chart(fig_rad, use_container_width=True)
+
+                else:
+                    if len(avail_inds) < 2:
+                        st.info("Pas assez d'indicateurs numériques disponibles pour le nuage 2D.")
+                    else:
+                        sc1, sc2, sc3 = st.columns(3)
+                        idx_x = avail_inds.index("RSI (14)") if "RSI (14)" in avail_inds else 0
+                        idx_y = avail_inds.index("Prob. Achat (%)") if "Prob. Achat (%)" in avail_inds else min(1, len(avail_inds) - 1)
+                        idx_c = avail_inds.index("ADX (14)") if "ADX (14)" in avail_inds else min(2, len(avail_inds) - 1)
+                        x_col = sc1.selectbox("Axe X", avail_inds, index=idx_x, key="tech_insp_exp_x")
+                        y_col = sc2.selectbox("Axe Y", avail_inds, index=idx_y, key="tech_insp_exp_y")
+                        c_col = sc3.selectbox("Couleur", avail_inds, index=idx_c, key="tech_insp_exp_c")
+
+                        sc_df = sel_df.dropna(subset=[x_col, y_col]).copy()
+                        if sc_df.empty:
+                            st.info("Données insuffisantes pour tracer ce nuage 2D.")
+                        else:
+                            fig_2d = go.Figure()
+                            fig_2d.add_trace(go.Scatter(
+                                x=pd.to_numeric(sc_df[x_col], errors="coerce"),
+                                y=pd.to_numeric(sc_df[y_col], errors="coerce"),
+                                mode="markers+text",
+                                text=sc_df["Symbole"].astype(str),
+                                textposition="top center",
+                                marker=dict(
+                                    size=13,
+                                    color=pd.to_numeric(sc_df[c_col], errors="coerce").fillna(0.0),
+                                    colorscale="RdYlGn",
+                                    showscale=True,
+                                    colorbar=dict(title=c_col),
+                                    line=dict(color="white", width=1),
+                                ),
+                                hovertemplate=(
+                                    "<b>%{text}</b><br>"
+                                    f"{x_col}: %{{x:.2f}}<br>"
+                                    f"{y_col}: %{{y:.2f}}<br>"
+                                    f"{c_col}: %{{marker.color:.2f}}<extra></extra>"
+                                ),
+                            ))
+                            fig_2d.update_layout(
+                                title=f"Nuage Expert : {x_col} vs {y_col} (couleur : {c_col})",
+                                xaxis_title=x_col,
+                                yaxis_title=y_col,
+                                template="plotly_dark",
+                                height=450,
+                            )
+                            st.plotly_chart(fig_2d, use_container_width=True)
+
+            else:
+                avail_hist_syms = df_view["Symbole"].astype(str).tolist()
+                win_map = {
+                    "3 mois (63j)": 63,
+                    "6 mois (126j)": 126,
+                    "1 an (252j)": 252,
+                    "2 ans (504j)": 504,
+                    "Tout": None,
+                }
+                hc1, hc2 = st.columns([2, 1])
+                sel_hist_sym = hc1.selectbox(
+                    "Action à analyser en détail",
+                    options=avail_hist_syms,
+                    key="tech_insp_exp_hist_sym",
+                )
+                sel_win_lbl = hc2.selectbox(
+                    "Fenêtre d'affichage",
+                    options=list(win_map.keys()),
+                    index=1,
+                    key="tech_insp_exp_hist_win",
+                )
+                hc3, hc4 = st.columns(2)
+                sel_overlays = hc3.multiselect(
+                    "Superpositions sur le prix",
+                    options=["SMA 20", "SMA 50", "SMA 200", "EMA 9", "VWAP", "Bandes de Bollinger", "Canal Donchian 20j"],
+                    default=["SMA 20", "SMA 50", "SMA 200", "Bandes de Bollinger"],
+                    key="tech_insp_exp_overlays",
+                )
+                sel_oscs = hc4.multiselect(
+                    "Panneaux d'oscillateurs",
+                    options=[
+                        "RSI (14)",
+                        "MACD & Histogramme",
+                        "ADX & DI Diff",
+                        "Volume & Ratio",
+                        "CMF (20)",
+                        "NATR (%) / Volatilité",
+                        "Bollinger %B & Width",
+                        "Stochastique %K",
+                        "Kaufman ER (10)",
+                    ],
+                    default=["RSI (14)", "MACD & Histogramme", "ADX & DI Diff"],
+                    key="tech_insp_exp_oscs",
+                )
+
+                hist_cache = st.session_state.setdefault("tech_insp_hist_cache", {})
+                cache_key = (sel_hist_sym, period, interval, labeling_mode)
+                if cache_key not in hist_cache:
+                    with st.spinner(f"Chargement de l'historique et calcul des indicateurs pour {sel_hist_sym}..."):
+                        try:
+                            df_raw_h = yf.download(sel_hist_sym, period=period, interval=interval, progress=False)
+                            if df_raw_h is not None and not df_raw_h.empty and len(df_raw_h) >= 30:
+                                if isinstance(df_raw_h.columns, pd.MultiIndex):
+                                    df_raw_h.columns = df_raw_h.columns.droplevel(1)
+                                df_raw_h = df_raw_h.loc[:, ~df_raw_h.columns.duplicated()].copy()
+                                hist_cache[cache_key] = add_features(df_raw_h, labeling_mode=labeling_mode)
+                            else:
+                                hist_cache[cache_key] = pd.DataFrame()
+                        except Exception:
+                            hist_cache[cache_key] = pd.DataFrame()
+
+                df_hist_full = hist_cache.get(cache_key, pd.DataFrame())
+                if df_hist_full is None or df_hist_full.empty:
+                    st.warning(f"Impossible de récupérer les données historiques pour {sel_hist_sym}.")
+                else:
+                    win_n = win_map[sel_win_lbl]
+                    df_plot = df_hist_full.tail(win_n).copy() if win_n is not None else df_hist_full.copy()
+                    n_rows = 1 + len(sel_oscs)
+                    row_heights = [1.0] if n_rows == 1 else [0.46] + [round(0.54 / len(sel_oscs), 4)] * len(sel_oscs)
+                    v_sp = 0.03 if n_rows == 1 else min(0.045, 0.35 / (n_rows - 1))
+                    sub_titles = [f"{sel_hist_sym} — Cours & Superpositions"] + sel_oscs
+
+                    fig_hist = make_subplots(
+                        rows=n_rows,
+                        cols=1,
+                        shared_xaxes=True,
+                        vertical_spacing=v_sp,
+                        row_heights=row_heights,
+                        subplot_titles=sub_titles,
+                    )
+
+                    fig_hist.add_trace(
+                        go.Candlestick(
+                            x=df_plot.index,
+                            open=df_plot["Open"],
+                            high=df_plot["High"],
+                            low=df_plot["Low"],
+                            close=df_plot["Close"],
+                            name="Cours",
+                        ),
+                        row=1,
+                        col=1,
+                    )
+
+                    overlay_map = {
+                        "SMA 20": ("SMA_20", "#38bdf8", "solid"),
+                        "SMA 50": ("SMA_50", "#f59e0b", "solid"),
+                        "SMA 200": ("SMA_200", "#ef4444", "solid"),
+                        "EMA 9": ("EMA_9", "#a855f7", "dot"),
+                        "VWAP": ("VWAP", "#ec4899", "dash"),
+                    }
+                    for ov_lbl in sel_overlays:
+                        if ov_lbl in overlay_map:
+                            col_n, col_hex, dash_s = overlay_map[ov_lbl]
+                            if col_n in df_plot.columns and df_plot[col_n].notna().any():
+                                fig_hist.add_trace(
+                                    go.Scatter(
+                                        x=df_plot.index,
+                                        y=df_plot[col_n],
+                                        mode="lines",
+                                        name=ov_lbl,
+                                        line=dict(color=col_hex, width=1.6, dash=dash_s),
+                                    ),
+                                    row=1,
+                                    col=1,
+                                )
+                        elif ov_lbl == "Bandes de Bollinger" and {"BB_Upper", "BB_Lower"}.issubset(df_plot.columns):
+                            fig_hist.add_trace(
+                                go.Scatter(
+                                    x=df_plot.index,
+                                    y=df_plot["BB_Upper"],
+                                    mode="lines",
+                                    name="BB Haute",
+                                    line=dict(color="rgba(148, 163, 184, 0.55)", width=1, dash="dash"),
+                                ),
+                                row=1,
+                                col=1,
+                            )
+                            fig_hist.add_trace(
+                                go.Scatter(
+                                    x=df_plot.index,
+                                    y=df_plot["BB_Lower"],
+                                    mode="lines",
+                                    name="BB Basse",
+                                    line=dict(color="rgba(148, 163, 184, 0.55)", width=1, dash="dash"),
+                                    fill="tonexty",
+                                    fillcolor="rgba(148, 163, 184, 0.08)",
+                                ),
+                                row=1,
+                                col=1,
+                            )
+                        elif ov_lbl == "Canal Donchian 20j" and {"High", "Low"}.issubset(df_plot.columns):
+                            d_hi = df_hist_full["High"].rolling(20, min_periods=10).max().reindex(df_plot.index)
+                            d_lo = df_hist_full["Low"].rolling(20, min_periods=10).min().reindex(df_plot.index)
+                            fig_hist.add_trace(
+                                go.Scatter(
+                                    x=df_plot.index, y=d_hi, mode="lines", name="Donchian Haut",
+                                    line=dict(color="#22c55e", width=1.1, dash="dot"),
+                                ),
+                                row=1, col=1,
+                            )
+                            fig_hist.add_trace(
+                                go.Scatter(
+                                    x=df_plot.index, y=d_lo, mode="lines", name="Donchian Bas",
+                                    line=dict(color="#ef4444", width=1.1, dash="dot"),
+                                ),
+                                row=1, col=1,
+                            )
+
+                    for osc_idx, osc_lbl in enumerate(sel_oscs, start=2):
+                        if osc_lbl == "RSI (14)" and "RSI" in df_plot.columns:
+                            fig_hist.add_trace(
+                                go.Scatter(x=df_plot.index, y=df_plot["RSI"], mode="lines", name="RSI (14)", line=dict(color="#38bdf8", width=1.8)),
+                                row=osc_idx, col=1,
+                            )
+                            fig_hist.add_hline(y=75, line_dash="dash", line_color="#ff4b4b", row=osc_idx, col=1)
+                            fig_hist.add_hline(y=30, line_dash="dash", line_color="#00ff88", row=osc_idx, col=1)
+                        elif osc_lbl == "MACD & Histogramme" and {"MACD", "Signal_Line", "MACD_Hist"}.issubset(df_plot.columns):
+                            hist_pct = df_plot["MACD_Hist"] * 100.0
+                            fig_hist.add_trace(
+                                go.Bar(
+                                    x=df_plot.index,
+                                    y=hist_pct,
+                                    name="MACD Hist (%)",
+                                    marker_color=["#00ff88" if (pd.notna(v) and v >= 0) else "#ff4b4b" for v in hist_pct],
+                                ),
+                                row=osc_idx, col=1,
+                            )
+                            fig_hist.add_trace(
+                                go.Scatter(x=df_plot.index, y=df_plot["MACD"] * 100.0, mode="lines", name="MACD (%)", line=dict(color="#38bdf8", width=1.4)),
+                                row=osc_idx, col=1,
+                            )
+                            fig_hist.add_trace(
+                                go.Scatter(x=df_plot.index, y=df_plot["Signal_Line"] * 100.0, mode="lines", name="Signal (%)", line=dict(color="#f59e0b", width=1.4)),
+                                row=osc_idx, col=1,
+                            )
+                            fig_hist.add_hline(y=0, line_dash="dot", line_color="#94a3b8", row=osc_idx, col=1)
+                        elif osc_lbl == "ADX & DI Diff" and "ADX" in df_plot.columns:
+                            fig_hist.add_trace(
+                                go.Scatter(x=df_plot.index, y=df_plot["ADX"], mode="lines", name="ADX (14)", line=dict(color="#f59e0b", width=1.8)),
+                                row=osc_idx, col=1,
+                            )
+                            if "DI_Diff" in df_plot.columns:
+                                di_vals = df_plot["DI_Diff"]
+                                fig_hist.add_trace(
+                                    go.Bar(
+                                        x=df_plot.index, y=di_vals, name="DI Diff (+DI/-DI)",
+                                        marker_color=["rgba(0,255,136,0.45)" if (pd.notna(v) and v >= 0) else "rgba(255,75,75,0.45)" for v in di_vals],
+                                    ),
+                                    row=osc_idx, col=1,
+                                )
+                            fig_hist.add_hline(y=25, line_dash="dash", line_color="#00d2ff", row=osc_idx, col=1)
+                        elif osc_lbl == "Volume & Ratio" and "Volume" in df_plot.columns:
+                            vol_colors = [
+                                "#00ff88" if c >= o else "#ff4b4b"
+                                for o, c in zip(df_plot["Open"], df_plot["Close"])
+                            ]
+                            fig_hist.add_trace(
+                                go.Bar(x=df_plot.index, y=df_plot["Volume"], name="Volume", marker_color=vol_colors),
+                                row=osc_idx, col=1,
+                            )
+                        elif osc_lbl == "CMF (20)" and "CMF_20" in df_plot.columns:
+                            fig_hist.add_trace(
+                                go.Scatter(
+                                    x=df_plot.index, y=df_plot["CMF_20"], mode="lines", name="CMF (20)",
+                                    fill="tozeroy", line=dict(color="#22c55e", width=1.6),
+                                ),
+                                row=osc_idx, col=1,
+                            )
+                            fig_hist.add_hline(y=0, line_dash="dot", line_color="#94a3b8", row=osc_idx, col=1)
+                        elif osc_lbl == "NATR (%) / Volatilité" and "NATR" in df_plot.columns:
+                            fig_hist.add_trace(
+                                go.Scatter(x=df_plot.index, y=df_plot["NATR"] * 100.0, mode="lines", name="NATR (%)", line=dict(color="#a855f7", width=1.6)),
+                                row=osc_idx, col=1,
+                            )
+                        elif osc_lbl == "Bollinger %B & Width" and {"BB_Percent", "BB_Width"}.issubset(df_plot.columns):
+                            fig_hist.add_trace(
+                                go.Scatter(x=df_plot.index, y=df_plot["BB_Percent"] * 100.0, mode="lines", name="BB %B (%)", line=dict(color="#38bdf8", width=1.6)),
+                                row=osc_idx, col=1,
+                            )
+                            fig_hist.add_trace(
+                                go.Scatter(x=df_plot.index, y=df_plot["BB_Width"] * 100.0, mode="lines", name="BB Width (%)", line=dict(color="#f59e0b", width=1.4)),
+                                row=osc_idx, col=1,
+                            )
+                        elif osc_lbl == "Stochastique %K" and "Stoch_K" in df_plot.columns:
+                            fig_hist.add_trace(
+                                go.Scatter(x=df_plot.index, y=df_plot["Stoch_K"], mode="lines", name="Stoch %K", line=dict(color="#06b6d4", width=1.6)),
+                                row=osc_idx, col=1,
+                            )
+                            fig_hist.add_hline(y=80, line_dash="dash", line_color="#ff4b4b", row=osc_idx, col=1)
+                            fig_hist.add_hline(y=20, line_dash="dash", line_color="#00ff88", row=osc_idx, col=1)
+                        elif osc_lbl == "Kaufman ER (10)" and "ER_10" in df_plot.columns:
+                            fig_hist.add_trace(
+                                go.Scatter(x=df_plot.index, y=df_plot["ER_10"], mode="lines", name="Kaufman ER (10)", line=dict(color="#eab308", width=1.6)),
+                                row=osc_idx, col=1,
+                            )
+
+                    fig_hist.update_layout(
+                        template="plotly_dark",
+                        xaxis_rangeslider_visible=False,
+                        height=max(460, 320 + 180 * len(sel_oscs)),
+                        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+                        margin=dict(t=60, b=30),
+                    )
+                    st.plotly_chart(fig_hist, use_container_width=True)
 
     with tab_chart:
         plot_df = df_view.dropna(subset=["RSI (14)", "Prob. Achat (%)"]).copy()
