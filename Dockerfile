@@ -28,7 +28,7 @@ RUN (python -m textblob.download_corpora || true) && \
 COPY . .
 
 # Sécurité : ne jamais embarquer d'ancien état de portefeuille ou config locale dans l'image
-RUN rm -f /app/portfolio.json /app/options_portfolio.json /app/bot_config.json /app/auto_trader_config.json /app/auto_trader_state.json
+RUN rm -f /app/portfolio.json /app/options_portfolio.json /app/bot_config.json /app/auto_trader_config.json /app/auto_trader_state.json /app/auto_trader_notifications.json /app/alpaca_config.json
 
 # Création des dossiers de persistance
 RUN mkdir -p /app/models /app/data /root/.xgboost_trader

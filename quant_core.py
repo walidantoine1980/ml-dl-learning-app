@@ -22,8 +22,11 @@ if sys.platform.startswith('win'):
         sys.stderr.reconfigure(encoding='utf-8', errors='replace')
     except Exception:
         pass
+import ast
 import json
 import pickle
+import re
+import threading
 try:
     import joblib
     HAS_JOBLIB = True
@@ -350,6 +353,24 @@ def convert_google_to_yahoo_ticker(ticker):
     return f"{symbol}{suffix}"
 
 
+_YF_COMPANY_NAME_CACHE = {}
+
+
+def _clean_company_label(raw_name, yahoo_ticker):
+    """Nettoie un nom d'entreprise en retirant un éventuel suffixe ` (TICKER)` et les blancs."""
+    sym = str(yahoo_ticker or "").strip()
+    txt = str(raw_name or "").strip()
+    if not txt:
+        return ""
+    if sym:
+        suffix = f" ({sym})"
+        if txt.lower().endswith(suffix.lower()):
+            txt = txt[: -len(suffix)].strip()
+    if not txt or (sym and txt.upper() == sym.upper()):
+        return ""
+    return txt
+
+
 def get_company_name_from_yahoo(yahoo_ticker):
     """Retrouve le nom lisible d'une entreprise via la table de tickers."""
     try:
@@ -362,6 +383,51 @@ def get_company_name_from_yahoo(yahoo_ticker):
     except Exception:
         pass
     return yahoo_ticker
+
+
+def get_real_company_name(yahoo_ticker, extra_name_map=None, fetch_yahoo=False):
+    """
+    Retourne le nom réel lisible d'une action sans le suffixe ticker (ex: `NFLX` -> `Netflix`).
+    Cherche dans `extra_name_map` (CSV / tableaux), puis `MAJOR_STOCKS`, puis optionnellement Yahoo Finance.
+    """
+    sym = str(yahoo_ticker or "").strip()
+    if not sym:
+        return ""
+
+    if isinstance(extra_name_map, dict):
+        for candidate_key in (sym, sym.upper()):
+            if candidate_key in extra_name_map:
+                cleaned = _clean_company_label(extra_name_map[candidate_key], sym)
+                if cleaned:
+                    return cleaned
+
+    local_lbl = get_company_name_from_yahoo(sym)
+    cleaned_local = _clean_company_label(local_lbl, sym)
+    if cleaned_local:
+        return cleaned_local
+
+    if fetch_yahoo:
+        cache_key = sym.upper()
+        if cache_key in _YF_COMPANY_NAME_CACHE:
+            cached = _YF_COMPANY_NAME_CACHE[cache_key]
+            return cached if cached else sym
+        resolved = ""
+        try:
+            tk = yf.Ticker(sym)
+            info = getattr(tk, "info", None)
+            if isinstance(info, dict):
+                for field in ("longName", "shortName", "displayName"):
+                    cand = _clean_company_label(info.get(field), sym)
+                    if cand:
+                        resolved = cand
+                        break
+        except Exception:
+            resolved = ""
+        _YF_COMPANY_NAME_CACHE[cache_key] = resolved
+        if resolved:
+            return resolved
+
+    return sym
 
 
 def get_option_multiplier_and_legislation(ticker):
@@ -984,6 +1050,8 @@ class MLTrader:
         self.backtest_results = None
         self.advanced_metrics = {}
         self.closed_trades = []
+        self.features = []
+        self._predict_lock = threading.RLock()
         self.saved_at = None
 
     def get_feature_list(self, df):
@@ -1826,22 +1894,290 @@ class MLTrader:
             self.is_trained = True
             return features
 
+    @staticmethod
+    def _collect_xgb_boosters(estimator, _visited=None):
+        """Collecte récursivement tous les boosters XGBoost imbriqués dans un modèle ou méta-estimateur."""
+        if estimator is None:
+            return []
+        if _visited is None:
+            _visited = set()
+        obj_id = id(estimator)
+        if obj_id in _visited:
+            return []
+        _visited.add(obj_id)
+
+        boosters = []
+        if hasattr(estimator, 'get_booster'):
+            try:
+                booster = estimator.get_booster()
+                if booster is not None:
+                    boosters.append(booster)
+            except Exception:
+                pass
+
+        for attr in ('estimator', 'base_estimator', 'classifier'):
+            sub = getattr(estimator, attr, None)
+            if sub is not None:
+                boosters.extend(MLTrader._collect_xgb_boosters(sub, _visited))
+
+        if hasattr(estimator, 'calibrated_classifiers_'):
+            for cc in getattr(estimator, 'calibrated_classifiers_', []) or []:
+                boosters.extend(MLTrader._collect_xgb_boosters(cc, _visited))
+
+        if hasattr(estimator, 'estimators_'):
+            for item in getattr(estimator, 'estimators_', []) or []:
+                sub = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
+                boosters.extend(MLTrader._collect_xgb_boosters(sub, _visited))
+
+        if hasattr(estimator, 'named_estimators_') and isinstance(getattr(estimator, 'named_estimators_', None), dict):
+            for sub in estimator.named_estimators_.values():
+                boosters.extend(MLTrader._collect_xgb_boosters(sub, _visited))
+
+        if hasattr(estimator, 'steps'):
+            for item in getattr(estimator, 'steps', []) or []:
+                sub = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
+                boosters.extend(MLTrader._collect_xgb_boosters(sub, _visited))
+
+        return boosters
+
+    @staticmethod
+    def _extract_xgb_booster_feature_names(estimator):
+        """Retourne les feature_names exacts du premier booster XGBoost qui en définit."""
+        for booster in MLTrader._collect_xgb_boosters(estimator):
+            try:
+                b_names = getattr(booster, 'feature_names', None)
+                if b_names:
+                    cleaned = [str(c) for c in b_names if c is not None and str(c) != ""]
+                    if cleaned:
+                        return cleaned
+            except Exception:
+                pass
+        return []
+
+    @staticmethod
+    def _extract_model_feature_names(estimator, _visited=None):
+        """Extrait récursivement les noms de colonnes attendus par un modèle ou un méta-estimateur."""
+        if estimator is None:
+            return []
+        if _visited is None:
+            _visited = set()
+        obj_id = id(estimator)
+        if obj_id in _visited:
+            return []
+        _visited.add(obj_id)
+
+        if hasattr(estimator, 'get_booster'):
+            try:
+                b_names = estimator.get_booster().feature_names
+                if b_names:
+                    return [str(c) for c in b_names if c is not None and str(c) != ""]
+            except Exception:
+                pass
+        fnames = getattr(estimator, 'feature_names_in_', None)
+        if fnames is not None and len(fnames) > 0:
+            return [str(c) for c in fnames if c is not None and str(c) != ""]
+        if hasattr(estimator, 'booster_') and hasattr(estimator.booster_, 'feature_name'):
+            try:
+                b_names = estimator.booster_.feature_name()
+                if b_names:
+                    return [str(c) for c in b_names if c is not None and str(c) != ""]
+            except Exception:
+                pass
+
+        if hasattr(estimator, 'calibrated_classifiers_'):
+            for cc in getattr(estimator, 'calibrated_classifiers_', []) or []:
+                for attr in ('estimator', 'base_estimator', 'classifier'):
+                    sub = getattr(cc, attr, None)
+                    found = MLTrader._extract_model_feature_names(sub, _visited)
+                    if found:
+                        return found
+
+        if hasattr(estimator, 'estimators_'):
+            for item in getattr(estimator, 'estimators_', []) or []:
+                sub = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
+                found = MLTrader._extract_model_feature_names(sub, _visited)
+                if found:
+                    return found
+
+        if hasattr(estimator, 'named_estimators_') and isinstance(getattr(estimator, 'named_estimators_', None), dict):
+            for sub in estimator.named_estimators_.values():
+                found = MLTrader._extract_model_feature_names(sub, _visited)
+                if found:
+                    return found
+
+        if hasattr(estimator, 'steps'):
+            for item in getattr(estimator, 'steps', []) or []:
+                sub = item[1] if isinstance(item, tuple) and len(item) >= 2 else item
+                found = MLTrader._extract_model_feature_names(sub, _visited)
+                if found:
+                    return found
+
+        for attr in ('estimator', 'base_estimator'):
+            sub = getattr(estimator, attr, None)
+            if sub is not None:
+                found = MLTrader._extract_model_feature_names(sub, _visited)
+                if found:
+                    return found
+
+        return []
+
+    @staticmethod
+    def _parse_expected_features_from_error(err_msg):
+        """Extrait la liste exacte des features attendues depuis un message `feature_names mismatch` XGBoost."""
+        if not err_msg or "feature_names mismatch" not in str(err_msg):
+            return []
+        match = re.search(r"feature_names mismatch:\s*(\[[^\]]*\])", str(err_msg))
+        if not match:
+            return []
+        try:
+            parsed = ast.literal_eval(match.group(1))
+        except Exception:
+            return []
+        if isinstance(parsed, (list, tuple)) and parsed:
+            cleaned = [str(c) for c in parsed if c is not None and str(c) != ""]
+            return cleaned
+        return []
+
+    def _resolve_expected_features(self, fallback_features=None):
+        """
+        Résout la liste ordonnée des variables attendues par le modèle.
+        Privilégie le contrat réel du booster/modèle entraîné avant les métadonnées stockées,
+        puis déduplique en préservant l'ordre exact.
+        """
+        candidates = []
+        model_obj = getattr(self, 'model', None)
+
+        xgb_names = self._extract_xgb_booster_feature_names(model_obj)
+        if xgb_names:
+            candidates = xgb_names
+        else:
+            extracted = self._extract_model_feature_names(model_obj)
+            if extracted:
+                candidates = extracted
+            else:
+                stored = getattr(self, 'features', None)
+                if stored and len(stored) > 0:
+                    candidates = [str(c) for c in stored]
+                elif fallback_features and len(fallback_features) > 0:
+                    candidates = [str(c) for c in fallback_features]
+                else:
+                    fi = getattr(self, 'feature_importances', None)
+                    if isinstance(fi, pd.DataFrame) and not fi.empty and 'Feature' in fi.columns:
+                        candidates = [str(c) for c in fi['Feature'].tolist()]
+
+        deduped = []
+        seen = set()
+        for col in candidates:
+            if col is None:
+                continue
+            s_col = str(col)
+            if not s_col or s_col in seen:
+                continue
+            seen.add(s_col)
+            deduped.append(s_col)
+        return deduped
+
+    @staticmethod
+    def _prepare_input_frame(last_row, features_expected):
+        """Prépare un DataFrame float strictement aligné sur l'ordre exact des colonnes attendues."""
+        if last_row is None or not features_expected:
+            return None
+        row_df = last_row.to_frame().T if isinstance(last_row, pd.Series) else last_row
+        if row_df is None or row_df.empty:
+            return None
+        row_df = row_df.loc[:, ~row_df.columns.duplicated()]
+        X_input = row_df.reindex(columns=features_expected, fill_value=0.0)
+        X_input = (
+            X_input.apply(pd.to_numeric, errors='coerce')
+            .replace([np.inf, -np.inf], 0.0)
+            .fillna(0.0)
+            .astype(float)
+        )
+        return X_input
+
     def predict(self, last_row, features):
         """
         Prédit la probabilité haussière pour la bougie suivante.
         Prend la bougie t courante et applique le coupe-circuit VIX si > 30.
-        Garantit l'alignement exact des colonnes attendues par le modèle.
+        Garantit l'alignement exact des colonnes attendues par le modèle, y compris pour les anciens .pkl
+        ou wrappers sklearn susceptibles de supprimer les noms de colonnes.
         """
-        if not self.is_trained:
+        if not self.is_trained or getattr(self, 'model', None) is None:
             return None
-        features_expected = getattr(self, 'features', features)
-        X_input = last_row.reindex(columns=features_expected, fill_value=0.0)
-        prob = float(self.model.predict_proba(X_input)[0][1])
+        features_expected = self._resolve_expected_features(features)
+        if not features_expected:
+            return None
 
-        if 'VIX' in last_row.columns:
-            vix_val = float(last_row['VIX'].iloc[0]) if isinstance(last_row['VIX'], pd.Series) else float(last_row['VIX'])
-            if vix_val > 30:
-                return 0.0
+        self.features = list(features_expected)
+        X_input = self._prepare_input_frame(last_row, features_expected)
+        if X_input is None or X_input.empty or X_input.shape[1] == 0:
+            return None
+
+        try:
+            prob_arr = self.model.predict_proba(X_input)
+        except ValueError as exc:
+            err_str = str(exc)
+            if "feature_names mismatch" not in err_str and "feature names" not in err_str.lower():
+                raise
+
+            retry_feats = (
+                self._extract_xgb_booster_feature_names(self.model)
+                or self._parse_expected_features_from_error(err_str)
+            )
+            X_retry = X_input
+            if retry_feats:
+                self.features = list(retry_feats)
+                prepared_retry = self._prepare_input_frame(last_row, retry_feats)
+                if prepared_retry is not None and not prepared_retry.empty and prepared_retry.shape[1] > 0:
+                    X_retry = prepared_retry
+            else:
+                retry_feats = list(X_input.columns)
+
+            try:
+                prob_arr = self.model.predict_proba(X_retry)
+            except ValueError as exc2:
+                err_str2 = str(exc2)
+                if "feature_names mismatch" in err_str2 and list(X_retry.columns) == list(retry_feats):
+                    # Certains wrappers sklearn (ex: CalibratedClassifierCV / VotingClassifier) convertissent
+                    # le DataFrame en ndarray avant d'appeler XGBoost ; X_retry étant déjà aligné sur retry_feats,
+                    # on neutralise temporairement booster.feature_names sous verrou puis on restaure.
+                    boosters = self._collect_xgb_boosters(self.model)
+                    if not boosters:
+                        raise
+                    lock = getattr(self, '_predict_lock', None)
+                    if lock is None:
+                        lock = threading.RLock()
+                        self._predict_lock = lock
+                    with lock:
+                        orig_names = [(b, getattr(b, 'feature_names', None)) for b in boosters]
+                        try:
+                            for b, _ in orig_names:
+                                b.feature_names = None
+                            prob_arr = self.model.predict_proba(X_retry)
+                        finally:
+                            for b, names in orig_names:
+                                b.feature_names = names
+                else:
+                    raise
+
+        prob = float(prob_arr[0][1])
+
+        vix_raw = None
+        if isinstance(last_row, pd.Series):
+            if 'VIX' in last_row.index:
+                vix_raw = last_row['VIX']
+                if isinstance(vix_raw, pd.Series):
+                    vix_raw = vix_raw.iloc[0] if not vix_raw.empty else None
+        elif 'VIX' in last_row.columns:
+            vix_col = last_row['VIX']
+            if isinstance(vix_col, pd.DataFrame):
+                vix_raw = vix_col.iloc[0, 0] if not vix_col.empty and vix_col.shape[1] > 0 else None
+            elif isinstance(vix_col, pd.Series):
+                vix_raw = vix_col.iloc[0] if not vix_col.empty else None
+            else:
+                vix_raw = vix_col
+        if vix_raw is not None and pd.notna(vix_raw) and float(vix_raw) > 30:
+            return 0.0
         return prob
 
     def save(self, filepath):
@@ -1883,7 +2219,7 @@ class MLTrader:
         trader.feature_importances = state['feature_importances']
         trader.backtest_results = state['backtest_results']
         trader.is_trained = state['is_trained']
-        trader.features = state.get('features', [])
+        trader.features = trader._resolve_expected_features(state.get('features', []))
         trader.advanced_metrics = state.get('advanced_metrics', {})
         trader.closed_trades = state.get('closed_trades', [])
         trader.saved_at = state.get('saved_at', None)

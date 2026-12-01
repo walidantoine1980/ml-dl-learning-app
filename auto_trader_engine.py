@@ -41,9 +41,20 @@ from quant_core import (
     execute_equity_trade,
     get_company_name_from_yahoo,
     get_macro_data,
+    get_real_company_name,
     join_macro_data,
     load_portfolio,
     save_portfolio,
+)
+from notifications import (
+    NotificationConfig,
+    NotificationDispatcher,
+    load_notification_config,
+    save_notification_config,
+)
+from alpaca_broker import (
+    AlpacaBrokerClient,
+    get_global_alpaca_broker,
 )
 from tickers_db import parse_and_validate_watchlist_csv
 
@@ -314,6 +325,8 @@ class AutoTraderEngine:
         macro_fetcher: Optional[Callable[[str, str], Optional[pd.DataFrame]]] = None,
         price_fetcher: Optional[Callable[[str], Optional[float]]] = None,
         state_file: str = AUTO_TRADER_STATE_FILE,
+        notifier: Optional[NotificationDispatcher] = None,
+        broker: Optional[AlpacaBrokerClient] = None,
     ) -> None:
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -324,6 +337,11 @@ class AutoTraderEngine:
         self._macro_fetcher = macro_fetcher or self._default_fetch_macro
         self._price_fetcher = price_fetcher or self._default_fetch_price
         self._state_file = state_file
+        self._notifier: NotificationDispatcher = notifier or NotificationDispatcher(load_notification_config())
+        self._custom_broker: bool = broker is not None
+        self._broker: AlpacaBrokerClient = broker if broker is not None else get_global_alpaca_broker()
+        self._vix_alert_active: bool = False
+        self._drawdown_alert_active: bool = False
 
         self.config: AutoTraderConfig = AutoTraderConfig()
         self._trained_models: Dict[str, MLTrader] = {}
@@ -438,6 +456,20 @@ class AutoTraderEngine:
             if len(self._trade_events) > 500:
                 self._trade_events = self._trade_events[-500:]
 
+    def update_notification_config(self, config: NotificationConfig, persist: bool = True) -> None:
+        """Met à jour à chaud la configuration des notifications temps réel."""
+        self._notifier.update_config(config)
+        if persist:
+            save_notification_config(config)
+
+    def get_notification_config(self) -> NotificationConfig:
+        """Retourne la configuration active des notifications."""
+        return self._notifier.get_config()
+
+    def test_notifications(self, config: Optional[NotificationConfig] = None) -> Dict[str, Tuple[bool, str]]:
+        """Envoie immédiatement une notification de test sur les canaux actifs."""
+        return self._notifier.send_test_notification(config)
+
     def _restore_state(self) -> None:
         """Restaure l'historique des transactions, logs et métriques depuis le stockage persistant."""
         if not self._state_file:
@@ -449,7 +481,7 @@ class AutoTraderEngine:
             candidates.append("auto_trader_state.json")
 
         best_snap = None
-        best_score = (-1, -1.0)
+        best_score = (-1, -1.0, -1.0)
         for path in candidates:
             if not path or not os.path.exists(path):
                 continue
@@ -459,8 +491,12 @@ class AutoTraderEngine:
                     data = json.load(f)
                 if not isinstance(data, dict):
                     continue
+                updated_at = float(data.get("_updated_at", 0.0) or 0.0)
                 ev_count = len(data.get("trade_events", []) or [])
-                score = (ev_count, mtime)
+                if updated_at > 0:
+                    score = (1, updated_at, mtime)
+                else:
+                    score = (0, float(ev_count), mtime)
                 if score > best_score:
                     best_score = score
                     best_snap = data
@@ -504,6 +540,7 @@ class AutoTraderEngine:
                 if os.path.normcase(os.path.abspath(p)) != os.path.normcase(os.path.abspath(self._state_file)):
                     targets.append(p)
         snap = self.get_status()
+        snap["_updated_at"] = time.time()
         for target in targets:
             try:
                 parent = os.path.dirname(os.path.abspath(target))
@@ -535,6 +572,18 @@ class AutoTraderEngine:
     # -------------------------------------------------------------------------
     # Gestion des modèles entraînés
     # -------------------------------------------------------------------------
+    @staticmethod
+    def _sync_trader_features(trader: MLTrader) -> None:
+        """Synchronise `trader.features` avec le contrat réel du modèle entraîné."""
+        if trader is None or not hasattr(trader, "_resolve_expected_features"):
+            return
+        try:
+            resolved = trader._resolve_expected_features(getattr(trader, "features", None))
+            if resolved:
+                trader.features = list(resolved)
+        except Exception:
+            pass
+
     def register_models(
         self,
         trained_models: Dict[str, MLTrader],
@@ -544,6 +593,7 @@ class AutoTraderEngine:
         with self._lock:
             for sym, model in (trained_models or {}).items():
                 if model is not None and getattr(model, "is_trained", False):
+                    self._sync_trader_features(model)
                     self._trained_models[sym] = model
                     if hasattr(model, "advanced_metrics") and isinstance(model.advanced_metrics, dict):
                         self._model_metrics.setdefault(sym, {}).update(model.advanced_metrics)
@@ -556,6 +606,7 @@ class AutoTraderEngine:
         with self._lock:
             trader = self._trained_models.get(symbol)
             if trader is not None and getattr(trader, "is_trained", False):
+                self._sync_trader_features(trader)
                 return trader
 
         # Repli : chargement depuis models/{symbol}_model.pkl si sauvegardé après apprentissage
@@ -564,6 +615,7 @@ class AutoTraderEngine:
             try:
                 loaded = MLTrader.load(model_path)
                 if loaded is not None and getattr(loaded, "is_trained", False):
+                    self._sync_trader_features(loaded)
                     with self._lock:
                         self._trained_models[symbol] = loaded
                         if hasattr(loaded, "advanced_metrics") and isinstance(loaded.advanced_metrics, dict):
@@ -626,59 +678,63 @@ class AutoTraderEngine:
         macro_df: Optional[pd.DataFrame],
         current_vix: Optional[float],
     ) -> Optional[Dict[str, Any]]:
-        trader = self._get_trader(symbol)
-        if trader is None:
+        try:
+            trader = self._get_trader(symbol)
+            if trader is None:
+                return None
+
+            df_raw = self._data_fetcher(symbol, self.config.period, self.config.interval)
+            if df_raw is None or df_raw.empty or len(df_raw) < 30:
+                return None
+
+            df = add_features(df_raw, labeling_mode=self.config.labeling_mode)
+            if macro_df is not None:
+                df = join_macro_data(df, macro_df)
+            if df.empty:
+                return None
+
+            last_row = df.iloc[-1:]
+            features = trader.get_feature_list(df)
+            prob_buy = trader.predict(last_row, features)
+            if prob_buy is None:
+                return None
+
+            current_price = float(last_row["Close"].iloc[0])
+            if current_price <= 0:
+                return None
+
+            raw_atr = last_row["ATR"].iloc[0] if "ATR" in last_row.columns else np.nan
+            current_atr = float(raw_atr) if pd.notna(raw_atr) and float(raw_atr) > 0 else (current_price * 0.02)
+
+            triggers = evaluate_multi_regime_triggers(
+                last_row.iloc[0],
+                current_price=current_price,
+                current_atr=current_atr,
+                trader_prob=prob_buy,
+                current_vix=current_vix,
+            )
+
+            with self._lock:
+                metrics = dict(self._model_metrics.get(symbol, {}))
+
+            score = self.compute_candidate_score(prob_buy, metrics, triggers)
+
+            return {
+                "symbol": symbol,
+                "name": get_company_name_from_yahoo(symbol),
+                "price": current_price,
+                "atr": current_atr,
+                "prob_buy": float(prob_buy),
+                "score": score,
+                "triggers": triggers,
+                "metrics": metrics,
+                "trend_status": triggers.get("trend_regime", {}).get("status", "UNKNOWN"),
+                "rsi_status": triggers.get("rsi_shield", {}).get("status", "NORMAL"),
+                "vix_status": triggers.get("macro_vix", {}).get("status", "CALM_MARKET"),
+            }
+        except Exception as exc:
+            self._log("WARN", f"Évaluation ignorée pour {symbol} : {exc}", ticker=symbol)
             return None
-
-        df_raw = self._data_fetcher(symbol, self.config.period, self.config.interval)
-        if df_raw is None or df_raw.empty or len(df_raw) < 30:
-            return None
-
-        df = add_features(df_raw, labeling_mode=self.config.labeling_mode)
-        if macro_df is not None:
-            df = join_macro_data(df, macro_df)
-        if df.empty:
-            return None
-
-        last_row = df.iloc[-1:]
-        features = trader.get_feature_list(df)
-        prob_buy = trader.predict(last_row, features)
-        if prob_buy is None:
-            return None
-
-        current_price = float(last_row["Close"].iloc[0])
-        if current_price <= 0:
-            return None
-
-        raw_atr = last_row["ATR"].iloc[0] if "ATR" in last_row.columns else np.nan
-        current_atr = float(raw_atr) if pd.notna(raw_atr) and float(raw_atr) > 0 else (current_price * 0.02)
-
-        triggers = evaluate_multi_regime_triggers(
-            last_row.iloc[0],
-            current_price=current_price,
-            current_atr=current_atr,
-            trader_prob=prob_buy,
-            current_vix=current_vix,
-        )
-
-        with self._lock:
-            metrics = dict(self._model_metrics.get(symbol, {}))
-
-        score = self.compute_candidate_score(prob_buy, metrics, triggers)
-
-        return {
-            "symbol": symbol,
-            "name": get_company_name_from_yahoo(symbol),
-            "price": current_price,
-            "atr": current_atr,
-            "prob_buy": float(prob_buy),
-            "score": score,
-            "triggers": triggers,
-            "metrics": metrics,
-            "trend_status": triggers.get("trend_regime", {}).get("status", "UNKNOWN"),
-            "rsi_status": triggers.get("rsi_shield", {}).get("status", "NORMAL"),
-            "vix_status": triggers.get("macro_vix", {}).get("status", "CALM_MARKET"),
-        }
 
     # -------------------------------------------------------------------------
     # Calcul de l'équité totale du portefeuille
@@ -701,6 +757,13 @@ class AutoTraderEngine:
     # -------------------------------------------------------------------------
     # Exécution d'un cycle autonome complet (Vente -> Sélection -> Achat)
     # -------------------------------------------------------------------------
+    def _use_alpaca_execution(self, dry_run: bool = False) -> bool:
+        if dry_run:
+            return False
+        if self.config.portfolio_path and not self._custom_broker:
+            return False
+        return bool(self._broker is not None and self._broker.is_active())
+
     def run_single_cycle(self) -> Dict[str, Any]:
         """
         Exécute une passe complète du cycle automatique :
@@ -712,6 +775,14 @@ class AutoTraderEngine:
         """
         cycle_start = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cfg = self.config
+        if self._use_alpaca_execution(cfg.dry_run):
+            ok_sync, _, sync_msg = self._broker.sync_local_portfolio_from_alpaca(
+                load_portfolio,
+                save_portfolio,
+                portfolio_path=cfg.portfolio_path,
+            )
+            if not ok_sync:
+                self._log("WARN", f"Synchronisation Alpaca pré-cycle ignorée : {sync_msg}")
         pf = self._load_pf()
         if not isinstance(pf.get("positions"), dict):
             pf["positions"] = {}
@@ -777,6 +848,15 @@ class AutoTraderEngine:
                     sl_price = avg_price
                     self._save_pf(pf)
                     self._log("INFO", f"Breakeven Stop activé : SL remonté à {avg_price:.2f} $", ticker=sym)
+                    self._notifier.notify_protection(
+                        alert_type="BREAKEVEN_STOP",
+                        title=f"SL remonté au PRU ({avg_price:.2f} $)",
+                        details=f"Cours actuel {current_price:.2f} $ (>= +1R). Position sécurisée à 0 risque.",
+                        symbol=sym,
+                        company_name=get_real_company_name(sym),
+                        dry_run=cfg.dry_run,
+                        cash=float(pf.get("cash", 0.0)),
+                    )
 
             # 1b. Trailing Stop serré dynamique (ATR + % depuis le plus haut, ne redescend jamais)
             if cfg.use_trailing_stop and current_price > avg_price:
@@ -812,22 +892,74 @@ class AutoTraderEngine:
 
             if sell_reason:
                 est_pnl = (current_price - avg_price) * qty
+                comp_name = get_real_company_name(sym)
                 if cfg.dry_run:
                     self._log("SELL", f"[DRY-RUN] Vente {qty:.2f} {sym} @ {current_price:.2f} $ — {sell_reason}", ticker=sym)
                     self._record_trade_event("SELL", sym, qty, current_price, sell_reason, pnl=est_pnl, dry_run=True)
                     sells_executed.append({"symbol": sym, "qty": qty, "price": current_price, "pnl": est_pnl, "reason": sell_reason})
+                    self._notifier.notify_order(
+                        action="SELL",
+                        symbol=sym,
+                        company_name=comp_name,
+                        qty=qty,
+                        price=current_price,
+                        avg_price=avg_price,
+                        pnl=est_pnl,
+                        pnl_pct=pnl_pct,
+                        reason=sell_reason,
+                        dry_run=True,
+                        cash_after=float(pf.get("cash", 0.0)),
+                        open_positions=sum(1 for p in pf.get("positions", {}).values() if p.get("qty", 0) > 0),
+                        max_positions=cfg.max_open_positions,
+                        session_realized_pnl=self._realized_pnl,
+                    )
                 else:
-                    ok, msg = execute_equity_trade(pf, sym, qty, "SELL", current_price)
+                    alp_order_id = ""
+                    use_alpaca = self._use_alpaca_execution(cfg.dry_run)
+                    if use_alpaca:
+                        ok_alp, alp_order, alp_msg = self._broker.close_position(sym, source="AUTOPILOT")
+                        if not ok_alp:
+                            ok_alp, alp_order, alp_msg = self._broker.submit_order(sym, "sell", qty, source="AUTOPILOT")
+                        if not ok_alp:
+                            self._log("WARN", f"[ALPACA] Échec vente {sym}: {alp_msg}", ticker=sym)
+                            continue
+                        alp_order_id = str(alp_order.get("id") or "")
+                        exec_px_alp = float(alp_order.get("filled_avg_price") or 0.0) or current_price
+                        ok, msg = execute_equity_trade(pf, sym, qty, "SELL", exec_px_alp, slippage=0.0, commission=0.0)
+                    else:
+                        exec_px_alp = current_price
+                        ok, msg = execute_equity_trade(pf, sym, qty, "SELL", current_price)
                     if ok:
+                        if use_alpaca and pf.get("history"):
+                            pf["history"][-1]["alpaca_order_id"] = alp_order_id
+                            pf["history"][-1]["broker"] = "ALPACA"
                         self._save_pf(pf)
                         realized = pf["history"][-1].get("pnl", est_pnl) if pf["history"] else est_pnl
                         with self._lock:
                             self._total_sells += 1
                             self._realized_pnl += float(realized)
                             self._last_sell_ts[sym] = time.time()
-                        self._log("SELL", f"Vente auto {qty:.2f} {sym} @ {current_price:.2f} $ (PnL: {realized:+.2f} $) — {sell_reason}", ticker=sym)
-                        self._record_trade_event("SELL", sym, qty, current_price, sell_reason, pnl=float(realized), dry_run=False)
-                        sells_executed.append({"symbol": sym, "qty": qty, "price": current_price, "pnl": float(realized), "reason": sell_reason})
+                            sess_pnl = self._realized_pnl
+                        prefix_log = "[ALPACA] " if use_alpaca else ""
+                        self._log("SELL", f"{prefix_log}Vente auto {qty:.2f} {sym} @ {exec_px_alp:.2f} $ (PnL: {realized:+.2f} $) — {sell_reason}", ticker=sym)
+                        self._record_trade_event("SELL", sym, qty, exec_px_alp, f"{prefix_log}{sell_reason}", pnl=float(realized), dry_run=False)
+                        sells_executed.append({"symbol": sym, "qty": qty, "price": exec_px_alp, "pnl": float(realized), "reason": sell_reason})
+                        self._notifier.notify_order(
+                            action="SELL",
+                            symbol=sym,
+                            company_name=comp_name,
+                            qty=qty,
+                            price=exec_px_alp,
+                            avg_price=avg_price,
+                            pnl=float(realized),
+                            pnl_pct=pnl_pct,
+                            reason=sell_reason,
+                            dry_run=False,
+                            cash_after=float(pf.get("cash", 0.0)),
+                            open_positions=sum(1 for p in pf.get("positions", {}).values() if p.get("qty", 0) > 0),
+                            max_positions=cfg.max_open_positions,
+                            session_realized_pnl=sess_pnl,
+                        )
                     else:
                         self._log("WARN", f"Échec vente {sym}: {msg}", ticker=sym)
             # 1d. Prise de profit partielle automatique (sécurise une partie des gains + remonte SL au Breakeven)
@@ -845,6 +977,7 @@ class AutoTraderEngine:
                     f"(+{pnl_pct:.2f}% >= +{cfg.partial_take_profit_pct:.1f}%)"
                 )
                 est_partial_pnl = (current_price - avg_price) * partial_qty
+                comp_name = get_real_company_name(sym)
                 if cfg.dry_run:
                     self._log(
                         "SELL",
@@ -853,9 +986,40 @@ class AutoTraderEngine:
                     )
                     self._record_trade_event("SELL (PARTIAL)", sym, partial_qty, current_price, partial_reason, pnl=est_partial_pnl, dry_run=True)
                     sells_executed.append({"symbol": sym, "qty": partial_qty, "price": current_price, "pnl": est_partial_pnl, "reason": partial_reason})
+                    self._notifier.notify_order(
+                        action="SELL (PARTIAL)",
+                        symbol=sym,
+                        company_name=comp_name,
+                        qty=partial_qty,
+                        price=current_price,
+                        avg_price=avg_price,
+                        pnl=est_partial_pnl,
+                        pnl_pct=pnl_pct,
+                        reason=partial_reason,
+                        dry_run=True,
+                        cash_after=float(pf.get("cash", 0.0)),
+                        open_positions=sum(1 for p in pf.get("positions", {}).values() if p.get("qty", 0) > 0),
+                        max_positions=cfg.max_open_positions,
+                        session_realized_pnl=self._realized_pnl,
+                    )
                 else:
-                    ok, msg = execute_equity_trade(pf, sym, partial_qty, "SELL (Partial TP)", current_price)
+                    alp_order_id = ""
+                    use_alpaca = self._use_alpaca_execution(cfg.dry_run)
+                    if use_alpaca:
+                        ok_alp, alp_order, alp_msg = self._broker.submit_order(sym, "sell", partial_qty, source="AUTOPILOT")
+                        if not ok_alp:
+                            self._log("WARN", f"[ALPACA] Échec vente partielle {sym}: {alp_msg}", ticker=sym)
+                            continue
+                        alp_order_id = str(alp_order.get("id") or "")
+                        exec_px_alp = float(alp_order.get("filled_avg_price") or 0.0) or current_price
+                        ok, msg = execute_equity_trade(pf, sym, partial_qty, "SELL (Partial TP)", exec_px_alp, slippage=0.0, commission=0.0)
+                    else:
+                        exec_px_alp = current_price
+                        ok, msg = execute_equity_trade(pf, sym, partial_qty, "SELL (Partial TP)", current_price)
                     if ok:
+                        if use_alpaca and pf.get("history"):
+                            pf["history"][-1]["alpaca_order_id"] = alp_order_id
+                            pf["history"][-1]["broker"] = "ALPACA"
                         rem_pos = pf["positions"].get(sym)
                         if rem_pos is not None:
                             rem_pos["partial_tp_taken"] = True
@@ -866,13 +1030,31 @@ class AutoTraderEngine:
                         with self._lock:
                             self._total_sells += 1
                             self._realized_pnl += float(realized)
+                            sess_pnl = self._realized_pnl
+                        prefix_log = "[ALPACA] " if use_alpaca else ""
                         self._log(
                             "SELL",
-                            f"Vente partielle {partial_qty} {sym} @ {current_price:.2f} $ (PnL: {realized:+.2f} $) — {partial_reason} | SL sécurisé au PRU ({avg_price:.2f} $)",
+                            f"{prefix_log}Vente partielle {partial_qty} {sym} @ {exec_px_alp:.2f} $ (PnL: {realized:+.2f} $) — {partial_reason} | SL sécurisé au PRU ({avg_price:.2f} $)",
                             ticker=sym,
                         )
-                        self._record_trade_event("SELL (PARTIAL)", sym, partial_qty, current_price, partial_reason, pnl=float(realized), dry_run=False)
-                        sells_executed.append({"symbol": sym, "qty": partial_qty, "price": current_price, "pnl": float(realized), "reason": partial_reason})
+                        self._record_trade_event("SELL (PARTIAL)", sym, partial_qty, exec_px_alp, f"{prefix_log}{partial_reason}", pnl=float(realized), dry_run=False)
+                        sells_executed.append({"symbol": sym, "qty": partial_qty, "price": exec_px_alp, "pnl": float(realized), "reason": partial_reason})
+                        self._notifier.notify_order(
+                            action="SELL (PARTIAL)",
+                            symbol=sym,
+                            company_name=comp_name,
+                            qty=partial_qty,
+                            price=exec_px_alp,
+                            avg_price=avg_price,
+                            pnl=float(realized),
+                            pnl_pct=pnl_pct,
+                            reason=f"{partial_reason} | SL sécurisé au PRU ({avg_price:.2f} $)",
+                            dry_run=False,
+                            cash_after=float(pf.get("cash", 0.0)),
+                            open_positions=sum(1 for p in pf.get("positions", {}).values() if p.get("qty", 0) > 0),
+                            max_positions=cfg.max_open_positions,
+                            session_realized_pnl=sess_pnl,
+                        )
                     else:
                         self._log("WARN", f"Échec vente partielle {sym}: {msg}", ticker=sym)
 
@@ -890,6 +1072,35 @@ class AutoTraderEngine:
             self._drawdown_halted = bool(cfg.max_drawdown_pct > 0 and dd_pct >= cfg.max_drawdown_pct)
 
         vix_halted = bool(cfg.use_vix_breaker and current_vix is not None and current_vix > cfg.vix_max_threshold)
+
+        # Notifications de protection (anti-spam sur transition d'état actif)
+        if self._drawdown_halted:
+            if not self._drawdown_alert_active:
+                self._drawdown_alert_active = True
+                self._notifier.notify_protection(
+                    alert_type="DRAWDOWN_BREAKER",
+                    title=f"Drawdown max atteint ({dd_pct:.2f}% >= {cfg.max_drawdown_pct:.1f}%)",
+                    details="Nouveaux achats automatiquement suspendus jusqu'à récupération du portefeuille.",
+                    dry_run=cfg.dry_run,
+                    cash=float(pf.get("cash", 0.0)),
+                    equity=equity,
+                )
+        else:
+            self._drawdown_alert_active = False
+
+        if vix_halted:
+            if not self._vix_alert_active:
+                self._vix_alert_active = True
+                self._notifier.notify_protection(
+                    alert_type="VIX_BREAKER",
+                    title=f"VIX critique ({current_vix:.1f} > {cfg.vix_max_threshold:.1f})",
+                    details="Coupe-circuit VIX activé : nouveaux achats suspendus.",
+                    dry_run=cfg.dry_run,
+                    cash=float(pf.get("cash", 0.0)),
+                    equity=equity,
+                )
+        else:
+            self._vix_alert_active = False
 
         # Point 2 : Régime de marché global (SPY > SMA200 & VIX < 20 -> 100%, sinon taille défensive)
         spy_above_sma200 = True
@@ -1026,18 +1237,58 @@ class AutoTraderEngine:
                 f"🟢 Top Score {cand['score']:.1f}/100 | Prob IA {cand['prob_buy']*100:.1f}% | "
                 f"Alloc {effective_pos_pct:.1f}% ({market_regime_lbl})"
             )
+            comp_name = get_real_company_name(sym)
 
             if cfg.dry_run:
                 self._log("BUY", f"[DRY-RUN] Achat {qty} {sym} @ {px:.2f} $ — {buy_reason}", ticker=sym)
                 self._record_trade_event("BUY", sym, qty, px, buy_reason, dry_run=True)
                 buys_executed.append({"symbol": sym, "qty": qty, "price": px, "score": cand["score"], "reason": buy_reason})
                 slots_available -= 1
+                est_sl = (px - 1.5 * atr_val) if (cfg.use_atr_stops and atr_val > 0) else (px * (1.0 - cfg.stop_loss_pct / 100.0) if cfg.stop_loss_pct > 0 else None)
+                est_tp = (px + 3.0 * atr_val) if (cfg.use_atr_stops and atr_val > 0) else (px * (1.0 + cfg.take_profit_pct / 100.0) if cfg.take_profit_pct > 0 else None)
+                self._notifier.notify_order(
+                    action="BUY",
+                    symbol=sym,
+                    company_name=comp_name,
+                    qty=qty,
+                    price=px,
+                    stop_loss=est_sl,
+                    take_profit=est_tp,
+                    atr=atr_val,
+                    score=cand.get("score"),
+                    prob_buy=cand.get("prob_buy"),
+                    market_regime=market_regime_lbl,
+                    alloc_pct=effective_pos_pct,
+                    reason=buy_reason,
+                    dry_run=True,
+                    cash_after=float(pf.get("cash", 0.0)),
+                    equity_after=equity,
+                    open_positions=sum(1 for p in pf.get("positions", {}).values() if p.get("qty", 0) > 0),
+                    max_positions=cfg.max_open_positions,
+                )
             else:
-                ok, msg = execute_equity_trade(pf, sym, qty, "BUY", px, current_atr=atr_val)
+                alp_order_id = ""
+                use_alpaca = self._use_alpaca_execution(cfg.dry_run)
+                if use_alpaca:
+                    ok_alp, alp_order, alp_msg = self._broker.submit_order(sym, "buy", qty, source="AUTOPILOT")
+                    if not ok_alp:
+                        self._log("WARN", f"[ALPACA] Échec achat {sym}: {alp_msg}", ticker=sym)
+                        continue
+                    alp_order_id = str(alp_order.get("id") or "")
+                    exec_px_alp = float(alp_order.get("filled_avg_price") or 0.0) or px
+                    ok, msg = execute_equity_trade(pf, sym, qty, "BUY", exec_px_alp, current_atr=atr_val, slippage=0.0, commission=0.0)
+                else:
+                    exec_px_alp = px
+                    ok, msg = execute_equity_trade(pf, sym, qty, "BUY", px, current_atr=atr_val)
                 if ok:
+                    if use_alpaca and pf.get("history"):
+                        pf["history"][-1]["alpaca_order_id"] = alp_order_id
+                        pf["history"][-1]["broker"] = "ALPACA"
                     # Ajuster SL/TP si l'utilisateur a défini des seuils % plus protecteurs/ciblés
                     pos = pf["positions"].get(sym)
                     if pos is not None:
+                        if use_alpaca:
+                            pos["broker"] = "ALPACA"
                         exec_px = pos["avg_price"]
                         if not cfg.use_atr_stops:
                             if cfg.stop_loss_pct > 0:
@@ -1047,16 +1298,39 @@ class AutoTraderEngine:
                     self._save_pf(pf)
                     with self._lock:
                         self._total_buys += 1
-                    self._log("BUY", f"Achat auto {qty} {sym} @ {px:.2f} $ — {buy_reason}", ticker=sym)
-                    self._record_trade_event("BUY", sym, qty, px, buy_reason, dry_run=False)
-                    buys_executed.append({"symbol": sym, "qty": qty, "price": px, "score": cand["score"], "reason": buy_reason})
+                    prefix_log = "[ALPACA] " if use_alpaca else ""
+                    self._log("BUY", f"{prefix_log}Achat auto {qty} {sym} @ {exec_px_alp:.2f} $ — {buy_reason}", ticker=sym)
+                    self._record_trade_event("BUY", sym, qty, exec_px_alp, f"{prefix_log}{buy_reason}", dry_run=False)
+                    buys_executed.append({"symbol": sym, "qty": qty, "price": exec_px_alp, "score": cand["score"], "reason": buy_reason})
                     slots_available -= 1
+                    exec_price_actual = float(pos.get("avg_price", exec_px_alp)) if pos is not None else exec_px_alp
+                    self._notifier.notify_order(
+                        action="BUY",
+                        symbol=sym,
+                        company_name=comp_name,
+                        qty=qty,
+                        price=exec_price_actual,
+                        stop_loss=pos.get("stop_loss") if pos is not None else None,
+                        take_profit=pos.get("take_profit") if pos is not None else None,
+                        atr=atr_val,
+                        score=cand.get("score"),
+                        prob_buy=cand.get("prob_buy"),
+                        market_regime=market_regime_lbl,
+                        alloc_pct=effective_pos_pct,
+                        reason=buy_reason,
+                        dry_run=False,
+                        cash_after=float(pf.get("cash", 0.0)),
+                        equity_after=self._compute_portfolio_equity(pf, price_cache),
+                        open_positions=sum(1 for p in pf.get("positions", {}).values() if p.get("qty", 0) > 0),
+                        max_positions=cfg.max_open_positions,
+                    )
                 else:
                     self._log("WARN", f"Échec achat {sym}: {msg}", ticker=sym)
 
         # Mise à jour finale des métriques de cycle
         equity_after = self._compute_portfolio_equity(pf, price_cache)
         with self._lock:
+            self._last_error = None
             self._cycle_count += 1
             self._last_cycle_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             self._current_equity = equity_after
@@ -1199,6 +1473,9 @@ class AutoTraderEngine:
         2. Vend toutes les positions ouvertes au prix du marché et repasse 100% Cash.
         """
         self.stop(timeout=3.0)
+        if self._use_alpaca_execution(False):
+            ok_all, _, alp_all_msg = self._broker.close_all_positions(cancel_orders=True, source="KILL-SWITCH")
+            self._log("SYSTEM" if ok_all else "WARN", alp_all_msg)
         pf = self._load_pf()
         positions = dict(pf.get("positions", {}))
         if not positions:
@@ -1207,11 +1484,13 @@ class AutoTraderEngine:
 
         closed_count = 0
         total_pnl = 0.0
+        liquidated_events: List[Dict[str, Any]] = []
         for sym, pos in positions.items():
             qty = float(pos.get("qty", 0.0))
             if qty <= 0:
                 continue
-            px = self._price_fetcher(sym) or float(pos.get("avg_price", 0.0))
+            avg_px = float(pos.get("avg_price", 0.0) or 0.0)
+            px = self._price_fetcher(sym) or avg_px
             if px <= 0:
                 continue
             ok, _ = execute_equity_trade(pf, sym, qty, "SELL (Emergency Kill Switch)", px)
@@ -1220,17 +1499,142 @@ class AutoTraderEngine:
                 total_pnl += pnl
                 closed_count += 1
                 self._record_trade_event("SELL (KILL-SWITCH)", sym, qty, px, "🚨 Liquidation totale d'urgence", pnl=pnl)
+                pnl_pct = ((px - avg_px) / avg_px * 100.0) if avg_px > 0 else None
+                liquidated_events.append({
+                    "symbol": sym,
+                    "qty": qty,
+                    "price": px,
+                    "avg_price": avg_px,
+                    "pnl": pnl,
+                    "pnl_pct": pnl_pct,
+                })
 
         if closed_count > 0:
             self._save_pf(pf)
+            cash_now = float(pf.get("cash", 0.0))
+            open_now = sum(1 for p in pf.get("positions", {}).values() if p.get("qty", 0) > 0)
+            equity_now = self._compute_portfolio_equity(pf, {}) if open_now > 0 else cash_now
             with self._lock:
                 self._total_sells += closed_count
                 self._realized_pnl += total_pnl
+                self._current_equity = equity_now
+                if equity_now > self._peak_equity:
+                    self._peak_equity = equity_now
+                self._equity_history.append({
+                    "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "cycle": self._cycle_count,
+                    "equity": round(equity_now, 2),
+                    "cash": round(cash_now, 2),
+                    "open_positions": open_now,
+                })
+                if len(self._equity_history) > 500:
+                    self._equity_history = self._equity_history[-500:]
+                sess_pnl = self._realized_pnl
+            for ev in liquidated_events:
+                self._notifier.notify_order(
+                    action="SELL (KILL-SWITCH)",
+                    symbol=ev["symbol"],
+                    company_name=get_real_company_name(ev["symbol"]),
+                    qty=ev["qty"],
+                    price=ev["price"],
+                    avg_price=ev["avg_price"],
+                    pnl=ev["pnl"],
+                    pnl_pct=ev["pnl_pct"],
+                    reason="🚨 Liquidation totale d'urgence (Kill Switch)",
+                    dry_run=False,
+                    cash_after=cash_now,
+                    equity_after=equity_now,
+                    open_positions=open_now,
+                    max_positions=self.config.max_open_positions,
+                    session_realized_pnl=sess_pnl,
+                )
 
         msg = f"🚨 Liquidation d'urgence terminée : {closed_count} position(s) clôturée(s), PnL réalisé : {total_pnl:+.2f} $."
         self._log("SYSTEM", msg)
         self._persist_state()
         return closed_count, total_pnl, msg
+
+    def reset_session_state(self) -> None:
+        """Réinitialise l'état de session Autopilot (courbe d'équité et compteurs) après remise à zéro du portefeuille."""
+        with self._lock:
+            self._cycle_count = 0
+            self._total_buys = 0
+            self._total_sells = 0
+            self._realized_pnl = 0.0
+            self._peak_equity = 100000.0
+            self._current_equity = 100000.0
+            self._drawdown_pct = 0.0
+            self._drawdown_halted = False
+            self._last_cycle_at = None
+            self._last_rankings = []
+            self._trade_events = []
+            self._equity_history = []
+        self._persist_state()
+
+    def sync_portfolio_snapshot(
+        self,
+        pf: Dict[str, Any],
+        live_equity: Optional[float] = None,
+    ) -> bool:
+        """
+        Synchronise la courbe d'équité Autopilot avec l'état réel de `portfolio.json`
+        (ex: après liquidation manuelle, Kill-Switch ou réinitialisation du portefeuille).
+        Retourne True uniquement si l'état a été modifié et persisté.
+        """
+        if not isinstance(pf, dict):
+            return False
+        cash_now = round(float(pf.get("cash", 0.0) or 0.0), 2)
+        positions = pf.get("positions") or {}
+        open_now = sum(
+            1 for p in positions.values()
+            if isinstance(p, dict) and float(p.get("qty", 0.0) or 0.0) > 0
+        )
+        hist_len = len(pf.get("history") or [])
+        eq_now = round(
+            float(live_equity if live_equity is not None else self._compute_portfolio_equity(pf, {})),
+            2,
+        )
+
+        # Cas 1 : portefeuille vierge / réinitialisé (0 position, 0 historique, 100 000 $ cash)
+        # mais courbe d'équité fantôme issue d'une ancienne session (cash != 100k ou positions > 0)
+        if open_now == 0 and hist_len == 0 and abs(cash_now - 100000.0) <= 0.01:
+            with self._lock:
+                has_stale_curve = any(
+                    int(pt.get("open_positions", 0) or 0) > 0
+                    or abs(float(pt.get("cash", 100000.0) or 0.0) - 100000.0) > 1.0
+                    for pt in self._equity_history
+                )
+            if has_stale_curve:
+                self.reset_session_state()
+                return True
+            return False
+
+        # Cas 2 : l'historique existe mais le dernier point ne reflète plus le cash ou le nb de positions réels
+        changed = False
+        with self._lock:
+            if not self._equity_history:
+                return False
+            last = self._equity_history[-1]
+            last_cash = float(last.get("cash", 0.0) or 0.0)
+            last_open = int(last.get("open_positions", -1))
+            if abs(last_cash - cash_now) > 0.50 or last_open != open_now:
+                self._current_equity = eq_now
+                if eq_now > self._peak_equity:
+                    self._peak_equity = eq_now
+                self._equity_history.append({
+                    "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    "cycle": self._cycle_count,
+                    "equity": eq_now,
+                    "cash": cash_now,
+                    "open_positions": open_now,
+                })
+                if len(self._equity_history) > 500:
+                    self._equity_history = self._equity_history[-500:]
+                changed = True
+
+        if changed:
+            self._persist_state()
+        return changed
 
     def get_status(self) -> Dict[str, Any]:
         """Retourne un instantané thread-safe de l'état complet du moteur."""
@@ -1260,6 +1664,8 @@ class AutoTraderEngine:
                 "logs": list(self._logs),
                 "trade_events": list(self._trade_events),
                 "equity_history": list(self._equity_history),
+                "notifications": self._notifier.get_summary(),
+                "alpaca": self._broker.get_summary(),
                 "config": self.config.to_dict(),
             }
 

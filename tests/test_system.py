@@ -25,6 +25,7 @@ from quant_core import (
     add_features, MLTrader, black_scholes, find_strike_for_delta,
     get_black_litterman_weights, execute_equity_trade, execute_option_trade,
     convert_google_to_yahoo_ticker, get_option_multiplier_and_legislation,
+    get_real_company_name,
     load_portfolio, save_portfolio, reset_portfolio,
     load_options_portfolio, save_options_portfolio, reset_options_portfolio,
     evaluate_multi_regime_triggers
@@ -630,6 +631,135 @@ class TestQuantCore(unittest.TestCase):
         self.assertIn("SELL", bt_sim['Trade_Event'].values)
         self.assertGreater(sim_adv.get('Profit Factor', 0.0), 0.0)
         self.assertGreater(bt_sim['Event_Portfolio_Value'].iloc[-1], 10000.0)
+
+    def test_24_legacy_pkl_empty_features_recovery(self):
+        """Vérifie qu'un ancien modèle .pkl sans clé 'features' retrouve ses colonnes exactes au chargement et à la prédiction."""
+        import tempfile
+        import pickle
+        df_full = add_features(self.sample_df, labeling_mode="next_day")
+        all_cols = MLTrader().get_feature_list(df_full)
+        subset_cols = all_cols[:12]
+
+        # Entraîne un modèle uniquement sur 12 colonnes (simulant un ancien jeu de features)
+        df_legacy = df_full.drop(columns=[c for c in all_cols if c not in subset_cols]).copy()
+        trader = MLTrader()
+        feats_used = trader.train(
+            df_legacy, optimize=False, use_wfa=False, calibrate=True, prune_collinear=False, retrain_final=True
+        )
+        self.assertEqual(len(feats_used), len(subset_cols))
+
+        with tempfile.NamedTemporaryFile(suffix=".pkl", delete=False) as tf:
+            legacy_path = tf.name
+        try:
+            # Simule un ancien .pkl enregistré sans la clé 'features' (ou vide [])
+            legacy_state = {
+                'model': trader.model,
+                'accuracy': trader.accuracy,
+                'feature_importances': trader.feature_importances,
+                'backtest_results': trader.backtest_results,
+                'is_trained': True,
+                'features': [],
+            }
+            with open(legacy_path, 'wb') as f:
+                pickle.dump(legacy_state, f)
+
+            reloaded = MLTrader.load(legacy_path)
+            self.assertEqual(reloaded.features, feats_used, "MLTrader.load() doit restaurer l'ordre exact des features depuis le modèle.")
+            prob = reloaded.predict(df_full.iloc[-1:], all_cols)
+            self.assertIsNotNone(prob)
+            self.assertGreaterEqual(prob, 0.0)
+            self.assertLessEqual(prob, 1.0)
+        finally:
+            if os.path.exists(legacy_path):
+                os.remove(legacy_path)
+
+    def test_25_feature_names_mismatch_priority_and_recovery(self):
+        """Vérifie la priorité des feature_names du booster et la récupération sur `feature_names mismatch`."""
+        expected_24 = [
+            'Returns', 'SMA_20_Ratio', 'SMA_50_Ratio', 'SMA_200_Ratio', 'EMA_9_Ratio',
+            'Vol_20', 'RSI', 'MACD', 'Signal_Line', 'BB_Percent', 'BB_Width', 'NATR',
+            'ADX', 'Volume_Ratio', 'Stoch_K', 'ROC', 'VWAP_Ratio',
+            'Lag_1_Return', 'Lag_2_Return', 'Lag_3_Return',
+            'SPY_Return', 'VIX', 'TNX', 'DXY_Return',
+        ]
+        df_full = add_features(self.sample_df, labeling_mode="next_day")
+
+        # 1. Priorité du booster XGBoost sur un trader.features obsolète ou désordonné
+        class _DummyBooster:
+            def __init__(self, names):
+                self.feature_names = list(names)
+
+        class _DummyCalibratedWrapper:
+            def __init__(self, names):
+                self._booster = _DummyBooster(names)
+                self.feature_names_in_ = np.array(['Wrong_Col_A', 'Wrong_Col_B'])
+                self.calls = []
+
+            def get_booster(self):
+                return self._booster
+
+            def predict_proba(self, X):
+                cols = list(X.columns) if hasattr(X, 'columns') else []
+                self.calls.append(cols)
+                if self._booster.feature_names is not None and cols != self._booster.feature_names:
+                    raise ValueError(f"feature_names mismatch: {self._booster.feature_names} [] expected {', '.join(self._booster.feature_names)} in input data")
+                return np.array([[0.35, 0.65]])
+
+        trader = MLTrader()
+        trader.is_trained = True
+        trader.features = ['Wrong_Col_A', 'Wrong_Col_B']
+        trader.model = _DummyCalibratedWrapper(expected_24)
+
+        # Dernière ligne avec colonnes dupliquées et macro manquantes (VIX/SPY/TNX/DXY absents)
+        dup_row = pd.concat([df_full.iloc[-1:], df_full.iloc[-1:][['RSI']]], axis=1)
+        prob_df = trader.predict(dup_row, ['Returns', 'RSI'])
+        self.assertAlmostEqual(prob_df, 0.65, places=6)
+        self.assertEqual(trader.features, expected_24)
+        self.assertEqual(trader.model.calls[-1], expected_24)
+
+        # Compatibilité pd.Series en entrée
+        prob_series = trader.predict(df_full.iloc[-1], ['Returns', 'RSI'])
+        self.assertAlmostEqual(prob_series, 0.65, places=6)
+
+        # 2. Récupération automatique lorsque le wrapper interne convertit en ndarray ([] sans noms)
+        class _NdarrayStrippingWrapper:
+            def __init__(self, names):
+                self._booster = _DummyBooster(names)
+
+            def get_booster(self):
+                return self._booster
+
+            def predict_proba(self, X):
+                if self._booster.feature_names is not None:
+                    raise ValueError(
+                        "feature_names mismatch: "
+                        f"{self._booster.feature_names} [] "
+                        "expected ROC, NATR, Lag_1_Return, SPY_Return in input data"
+                    )
+                return np.array([[0.28, 0.72]])
+
+        trader_strip = MLTrader()
+        trader_strip.is_trained = True
+        trader_strip.features = ['Wrong_Col']
+        trader_strip.model = _NdarrayStrippingWrapper(expected_24)
+
+        prob_recovered = trader_strip.predict(df_full.iloc[-1:], expected_24)
+        self.assertAlmostEqual(prob_recovered, 0.72, places=6)
+        # Vérifie que booster.feature_names est bien restauré après la prédiction
+        self.assertEqual(trader_strip.model._booster.feature_names, expected_24)
+
+    def test_26_get_real_company_name_resolution(self):
+        """Vérifie la résolution du nom réel de l'action (ex: NFLX -> Netflix, NWG.L -> NatWest Group)."""
+        self.assertEqual(get_real_company_name("NFLX", fetch_yahoo=False), "Netflix")
+        self.assertEqual(
+            get_real_company_name("NWG.L", extra_name_map={"NWG.L": "NatWest Group"}, fetch_yahoo=False),
+            "NatWest Group",
+        )
+        self.assertEqual(
+            get_real_company_name("NFLX", extra_name_map={"NFLX": "Netflix (NFLX)"}, fetch_yahoo=False),
+            "Netflix",
+        )
+        self.assertEqual(get_real_company_name("UNKNW999", fetch_yahoo=False), "UNKNW999")
 
 
 if __name__ == "__main__":

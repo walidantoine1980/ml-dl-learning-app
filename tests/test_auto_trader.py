@@ -532,6 +532,277 @@ class TestAutoTraderEngine(unittest.TestCase):
             pf3 = load_portfolio(filepath=pf_path)
             self.assertNotIn("AAPL", pf3["positions"])
 
+    def test_12_single_ticker_error_does_not_abort_cycle(self):
+        """Vérifie qu'une exception sur un ticker n'interrompt pas le cycle Autopilot ni l'évaluation des autres titres."""
+        class _BrokenStub(_StubTrader):
+            def predict(self, last_row, features):
+                raise ValueError("feature_names mismatch simulated")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pf_path = os.path.join(tmpdir, "pf.json")
+            state_path = os.path.join(tmpdir, "state_12.json")
+            save_portfolio({"cash": 100000.0, "positions": {}, "history": []}, filepath=pf_path, allow_reset=True)
+
+            engine = AutoTraderEngine(
+                data_fetcher=lambda s, p, i: _make_ohlcv_df(100.0, final_price=100.0),
+                macro_fetcher=lambda p, i: None,
+                price_fetcher=lambda s: 100.0,
+                state_file=state_path,
+            )
+            engine.config = AutoTraderConfig(
+                tickers=["BROKEN", "NVDA"],
+                use_rsi_shield=False,
+                use_wfa_quality_filter=False,
+                portfolio_path=pf_path,
+            )
+            engine.register_models({
+                "BROKEN": _BrokenStub(prob_value=0.70),
+                "NVDA": _StubTrader(prob_value=0.75, sharpe=0.50, pf=1.40),
+            })
+
+            report = engine.run_single_cycle()
+            self.assertEqual(report["rankings_count"], 1)
+            self.assertEqual(len(report["buys"]), 1)
+            self.assertEqual(report["buys"][0]["symbol"], "NVDA")
+            st = engine.get_status()
+            self.assertTrue(any(log.get("level") == "WARN" and log.get("ticker") == "BROKEN" for log in st["logs"]))
+
+    def test_13_successful_single_cycle_clears_last_error_and_heals_features(self):
+        """Vérifie qu'un cycle manuel réussi efface `last_error` et synchronise `trader.features`."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pf_path = os.path.join(tmpdir, "pf.json")
+            state_path = os.path.join(tmpdir, "state_13.json")
+            save_portfolio({"cash": 100000.0, "positions": {}, "history": []}, filepath=pf_path, allow_reset=True)
+
+            class _MismatchHealingStub(_StubTrader):
+                def __init__(self):
+                    super().__init__(prob_value=0.70, sharpe=0.60, pf=1.50)
+                    self.features = ["OBSOLETE_COL"]
+
+                def _resolve_expected_features(self, fallback_features=None):
+                    return ["Returns", "RSI"]
+
+            stub = _MismatchHealingStub()
+            engine = AutoTraderEngine(
+                data_fetcher=lambda s, p, i: _make_ohlcv_df(100.0, final_price=100.0),
+                macro_fetcher=lambda p, i: None,
+                price_fetcher=lambda s: 100.0,
+                state_file=state_path,
+            )
+            engine.config = AutoTraderConfig(
+                tickers=["AAPL"],
+                use_rsi_shield=False,
+                use_wfa_quality_filter=False,
+                portfolio_path=pf_path,
+            )
+            engine._last_error = "feature_names mismatch: old error"
+            engine.register_models({"AAPL": stub})
+
+            self.assertEqual(stub.features, ["Returns", "RSI"])
+            report = engine.run_single_cycle()
+            self.assertEqual(report["rankings_count"], 1)
+            self.assertIsNone(engine.get_status()["last_error"])
+
+    def test_14_realtime_notifications_orders_protections_and_dry_run(self):
+        """Vérifie le déclenchement des notifications sur BUY, SELL, PARTIAL, Breakeven, VIX, Drawdown, Kill-Switch et Dry-Run."""
+        from notifications import NotificationConfig, NotificationDispatcher
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pf_path = os.path.join(tmpdir, "pf.json")
+            state_path = os.path.join(tmpdir, "state_14.json")
+            save_portfolio(
+                {
+                    "cash": 50000.0,
+                    "positions": {
+                        "AAPL": {"qty": 10, "avg_price": 100.0, "stop_loss": 96.0, "take_profit": 115.0},
+                        "MSFT": {"qty": 10, "avg_price": 200.0, "stop_loss": 192.0, "take_profit": 210.0},
+                    },
+                    "history": [],
+                },
+                filepath=pf_path,
+                allow_reset=True,
+            )
+
+            tg_events = []
+            mail_events = []
+            cfg_notif = NotificationConfig(
+                enabled=True,
+                telegram_enabled=True,
+                telegram_bot_token="tok",
+                telegram_chat_id="123",
+                email_enabled=True,
+                smtp_host="smtp.example.com",
+                smtp_username="bot@example.com",
+                email_to="user@example.com",
+                notify_on_buy=True,
+                notify_on_sell=True,
+                notify_on_protection=True,
+                notify_in_dry_run=True,
+            )
+            dispatcher = NotificationDispatcher(
+                config=cfg_notif,
+                telegram_sender=lambda tok, cid, html_txt, timeout: (tg_events.append(html_txt) or True, "OK"),
+                email_sender=lambda c, subj, txt, html_b, timeout: (mail_events.append(subj) or True, "OK"),
+                max_retries=0,
+            )
+
+            live_prices = {"AAPL": 104.5, "MSFT": 211.0, "NVDA": 100.0}
+            macro_vix = {"val": 15.0}
+
+            def _macro_fn(p, i):
+                dates = pd.date_range("2025-01-01", periods=30, freq="B")
+                return pd.DataFrame(
+                    {
+                        "SPY_Return": np.zeros(30),
+                        "VIX": np.full(30, macro_vix["val"]),
+                        "TNX": np.full(30, 4.0),
+                        "DXY_Return": np.zeros(30),
+                        "SPY_Above_SMA200": np.ones(30),
+                    },
+                    index=dates,
+                )
+
+            engine = AutoTraderEngine(
+                data_fetcher=lambda s, p, i: _make_ohlcv_df(base_price=live_prices[s], final_price=live_prices[s]),
+                macro_fetcher=_macro_fn,
+                price_fetcher=lambda s: live_prices[s],
+                state_file=state_path,
+                notifier=dispatcher,
+            )
+            engine.config = AutoTraderConfig(
+                tickers=["AAPL", "MSFT", "NVDA"],
+                use_live_intraday_price=True,
+                take_profit_pct=5.0,
+                use_atr_stops=False,
+                use_breakeven_stop=True,
+                use_partial_take_profit=True,
+                partial_take_profit_pct=3.0,
+                partial_take_profit_ratio=0.40,
+                use_vix_breaker=True,
+                vix_max_threshold=30.0,
+                use_rsi_shield=False,
+                use_wfa_quality_filter=False,
+                min_buy_prob=0.60,
+                portfolio_path=pf_path,
+            )
+            engine.register_models({
+                "AAPL": _StubTrader(prob_value=0.65),
+                "MSFT": _StubTrader(prob_value=0.65),
+                "NVDA": _StubTrader(prob_value=0.80, sharpe=0.70, pf=1.50),
+            })
+
+            # Cycle 1 : MSFT -> Vente Totale (TP +5.5%), AAPL -> Breakeven (+4.5% >= +1R) + Vente Partielle (40%), NVDA -> Achat
+            engine.run_single_cycle()
+            self.assertTrue(dispatcher.flush(timeout=3.0))
+            joined_subj = "\n".join(mail_events)
+            self.assertIn("BREAKEVEN STOP", joined_subj)
+            self.assertIn("VENTE PARTIELLE EXÉCUTÉE — AAPL", joined_subj)
+            self.assertIn("VENTE EXÉCUTÉE — MSFT", joined_subj)
+            self.assertIn("ACHAT EXÉCUTÉ — NVDA", joined_subj)
+            self.assertEqual(len(tg_events), len(mail_events))
+
+            # Cycle 2 : VIX critique -> Coupe-circuit VIX (1 seule alerte grâce à l'anti-spam)
+            mail_events.clear()
+            macro_vix["val"] = 33.5
+            engine.run_single_cycle()
+            engine.run_single_cycle()
+            self.assertTrue(dispatcher.flush(timeout=3.0))
+            vix_alerts = [s for s in mail_events if "COUPE-CIRCUIT VIX" in s]
+            self.assertEqual(len(vix_alerts), 1)
+
+            # Mode Dry-Run : doit aussi notifier avec le badge [DRY-RUN]
+            mail_events.clear()
+            macro_vix["val"] = 15.0
+            engine.config.dry_run = True
+            engine.run_single_cycle()
+            self.assertTrue(dispatcher.flush(timeout=3.0))
+            self.assertTrue(any("[DRY-RUN]" in s for s in mail_events))
+
+            # Kill-Switch -> Liquidation d'urgence notifiée
+            mail_events.clear()
+            engine.config.dry_run = False
+            closed, _, _ = engine.emergency_liquidate_all()
+            self.assertGreaterEqual(closed, 1)
+            self.assertTrue(dispatcher.flush(timeout=3.0))
+            self.assertTrue(any("LIQUIDATION KILL-SWITCH" in s for s in mail_events))
+
+    def test_14_equity_history_sync_on_kill_switch_manual_liquidation_and_reset(self):
+        """Vérifie la synchronisation de la courbe d'équité après Kill-Switch, liquidation manuelle et reset."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pf_path = os.path.join(tmpdir, "pf_sync.json")
+            state_path = os.path.join(tmpdir, "state_sync.json")
+
+            save_portfolio(
+                {
+                    "cash": 50000.0,
+                    "positions": {
+                        "AAPL": {"qty": 100.0, "avg_price": 500.0, "stop_loss": 470.0, "take_profit": 560.0}
+                    },
+                    "history": [{"action": "BUY", "ticker": "AAPL", "qty": 100.0, "price": 500.0}],
+                },
+                filepath=pf_path,
+                allow_reset=True,
+            )
+
+            engine = AutoTraderEngine(
+                data_fetcher=lambda s, p, i: _make_ohlcv_df(base_price=500.0, final_price=500.0),
+                macro_fetcher=lambda p, i: None,
+                price_fetcher=lambda s: 500.0,
+                state_file=state_path,
+            )
+            engine.config = AutoTraderConfig(
+                tickers=["AAPL"],
+                use_rsi_shield=False,
+                use_wfa_quality_filter=False,
+                portfolio_path=pf_path,
+            )
+            engine.register_models({"AAPL": _StubTrader(prob_value=0.65)})
+            engine.run_single_cycle()
+
+            # 1. Kill-Switch : doit ajouter un point post-liquidation avec 0 position ouverte et cash == equity
+            closed, _, _ = engine.emergency_liquidate_all()
+            self.assertEqual(closed, 1)
+            st_after_ks = engine.get_status()
+            last_pt = st_after_ks["equity_history"][-1]
+            self.assertEqual(last_pt["open_positions"], 0)
+            self.assertAlmostEqual(last_pt["cash"], last_pt["equity"], places=2)
+            self.assertGreater(last_pt["cash"], 90000.0)
+
+            # 2. Liquidation manuelle externe sur un portefeuille à 2 positions -> sync_portfolio_snapshot
+            pf_manual = {
+                "cash": 70000.0,
+                "positions": {"MSFT": {"qty": 100.0, "avg_price": 300.0}},
+                "history": [{"action": "BUY", "ticker": "MSFT", "qty": 100.0, "price": 300.0}],
+            }
+            self.assertTrue(engine.sync_portfolio_snapshot(pf_manual, live_equity=100000.0))
+            st_after_buy = engine.get_status()
+            self.assertEqual(st_after_buy["equity_history"][-1]["open_positions"], 1)
+            self.assertAlmostEqual(st_after_buy["equity_history"][-1]["cash"], 70000.0, places=2)
+
+            pf_liquidated = {
+                "cash": 100500.0,
+                "positions": {},
+                "history": [
+                    {"action": "BUY", "ticker": "MSFT", "qty": 100.0, "price": 300.0},
+                    {"action": "SELL (Manual)", "ticker": "MSFT", "qty": 100.0, "price": 305.0, "pnl": 500.0},
+                ],
+            }
+            self.assertTrue(engine.sync_portfolio_snapshot(pf_liquidated, live_equity=100500.0))
+            st_after_man = engine.get_status()
+            self.assertEqual(st_after_man["equity_history"][-1]["open_positions"], 0)
+            self.assertAlmostEqual(st_after_man["equity_history"][-1]["cash"], 100500.0, places=2)
+            # Appel répété sans changement : ne doit pas dupliquer de point
+            self.assertFalse(engine.sync_portfolio_snapshot(pf_liquidated, live_equity=100500.0))
+
+            # 3. Reset complet à 100 000 $ (0 position, 0 historique) -> purge la courbe fantôme et survit au rechargement
+            empty_pf = {"cash": 100000.0, "positions": {}, "history": []}
+            self.assertTrue(engine.sync_portfolio_snapshot(empty_pf, live_equity=100000.0))
+            self.assertEqual(engine.get_status()["equity_history"], [])
+
+            engine_reloaded = AutoTraderEngine(state_file=state_path)
+            self.assertEqual(engine_reloaded.get_status()["equity_history"], [])
+            self.assertEqual(engine_reloaded.get_status()["cycle_count"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

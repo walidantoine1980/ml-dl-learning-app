@@ -45,6 +45,7 @@ import glob
 from quant_core import (
     add_features, get_macro_data as qc_get_macro_data, join_macro_data,
     MLTrader, convert_google_to_yahoo_ticker, get_company_name_from_yahoo,
+    get_real_company_name,
     get_option_multiplier_and_legislation, get_black_litterman_weights,
     black_scholes, find_strike_for_delta, run_options_backtest_simulation,
     get_portfolio_path, load_portfolio, save_portfolio, reset_portfolio,
@@ -67,6 +68,42 @@ from auto_trader_engine import (
     load_auto_trader_config,
     save_auto_trader_config,
 )
+from notifications import (
+    NotificationConfig,
+    detect_telegram_chat_id,
+    load_notification_config,
+    save_notification_config,
+)
+from alpaca_broker import (
+    AlpacaConfig,
+    get_global_alpaca_broker,
+    load_alpaca_config,
+    normalize_symbol_for_alpaca,
+    save_alpaca_config,
+)
+
+
+def _route_manual_order_via_alpaca(ticker, side, qty, fallback_price, close_full=False):
+    """
+    Si Alpaca est actif, exécute l'ordre manuel sur Alpaca Markets.
+    Retourne None si Alpaca est inactif (mode simulation locale inchangé),
+    sinon (ok, order_dict, message, exec_price).
+    """
+    broker = get_global_alpaca_broker()
+    if not broker.is_active():
+        return None
+    side_low = str(side or "").strip().lower()
+    if close_full and side_low == "sell":
+        ok, order, msg = broker.close_position(ticker, source="MANUAL")
+        if not ok:
+            ok, order, msg = broker.submit_order(ticker, "sell", qty, source="MANUAL")
+    else:
+        ok, order, msg = broker.submit_order(ticker, side_low, qty, source="MANUAL")
+    if not ok:
+        return False, order, msg, float(fallback_price or 0.0)
+    fill_px = float(order.get("filled_avg_price") or 0.0)
+    exec_px = fill_px if fill_px > 0 else float(fallback_price or 0.0)
+    return True, order, msg, exec_px
 # Le chargement des portefeuilles personnalisés est maintenant géré dynamiquement par tickers_db.py
 
 @st.cache_resource(show_spinner="Chargement du modèle Deep Learning NLP (FinBERT)...")
@@ -450,36 +487,69 @@ def run_single_mode(ticker, period, interval, initial_capital, optimize_model, u
                         pf['positions'] = {}
                     if not isinstance(pf.get('history'), list):
                         pf['history'] = []
-                    # Simulation Event-Driven (Slippage + Commissions)
-                    exec_price = current_price * 1.0010  # +0.10% Slippage
-                    cost = position_size * exec_price
-                    commission = cost * 0.0005           # +0.05% Frais
-                    total_cost = cost + commission
-                    
-                    if pf.get('cash', 0.0) >= total_cost:
-                        pf['cash'] -= total_cost
-                        # Update positions
-                        if ticker in pf['positions']:
-                            old_qty = pf['positions'][ticker]['qty']
-                            old_price = pf['positions'][ticker]['avg_price']
-                            new_qty = old_qty + position_size
-                            new_price = ((old_qty * old_price) + total_cost) / new_qty
-                            pf['positions'][ticker] = {'qty': new_qty, 'avg_price': new_price, 'stop_loss': float(stop_loss), 'take_profit': float(take_profit)}
+
+                    alp_res = _route_manual_order_via_alpaca(ticker, "buy", position_size, current_price)
+                    if alp_res is not None:
+                        ok_alp, alp_order, alp_msg, exec_price = alp_res
+                        if not ok_alp:
+                            st.error(f"❌ Échec ordre Alpaca : {alp_msg}")
                         else:
-                            pf['positions'][ticker] = {'qty': position_size, 'avg_price': exec_price, 'stop_loss': float(stop_loss), 'take_profit': float(take_profit)}
-                        
-                        pf['history'].append({
-                            'date': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                            'action': 'BUY',
-                            'ticker': ticker,
-                            'qty': position_size,
-                            'price': exec_price,
-                            'total': total_cost
-                        })
-                        save_portfolio(pf)
-                        st.success(f"Ordre exécuté virtuellement ! {position_size} actions {ticker} achetées (Slippage et Frais inclus).")
+                            total_cost = position_size * exec_price
+                            if pf.get('cash', 0.0) >= total_cost:
+                                pf['cash'] -= total_cost
+                            if ticker in pf['positions']:
+                                old_qty = pf['positions'][ticker]['qty']
+                                old_price = pf['positions'][ticker]['avg_price']
+                                new_qty = old_qty + position_size
+                                new_price = ((old_qty * old_price) + total_cost) / new_qty
+                                pf['positions'][ticker] = {'qty': new_qty, 'avg_price': new_price, 'stop_loss': float(stop_loss), 'take_profit': float(take_profit), 'broker': 'ALPACA'}
+                            else:
+                                pf['positions'][ticker] = {'qty': position_size, 'avg_price': exec_price, 'stop_loss': float(stop_loss), 'take_profit': float(take_profit), 'broker': 'ALPACA'}
+                            pf['history'].append({
+                                'date': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                'action': 'BUY (Alpaca)',
+                                'ticker': normalize_symbol_for_alpaca(ticker),
+                                'qty': position_size,
+                                'price': exec_price,
+                                'total': total_cost,
+                                'alpaca_order_id': alp_order.get('id', ''),
+                                'broker': 'ALPACA',
+                            })
+                            save_portfolio(pf)
+                            get_global_auto_trader().sync_portfolio_snapshot(pf)
+                            st.success(f"🦙 {alp_msg}")
                     else:
-                        st.error("Fonds insuffisants dans le Paper Trading.")
+                        # Simulation Event-Driven (Slippage + Commissions)
+                        exec_price = current_price * 1.0010  # +0.10% Slippage
+                        cost = position_size * exec_price
+                        commission = cost * 0.0005           # +0.05% Frais
+                        total_cost = cost + commission
+                        
+                        if pf.get('cash', 0.0) >= total_cost:
+                            pf['cash'] -= total_cost
+                            # Update positions
+                            if ticker in pf['positions']:
+                                old_qty = pf['positions'][ticker]['qty']
+                                old_price = pf['positions'][ticker]['avg_price']
+                                new_qty = old_qty + position_size
+                                new_price = ((old_qty * old_price) + total_cost) / new_qty
+                                pf['positions'][ticker] = {'qty': new_qty, 'avg_price': new_price, 'stop_loss': float(stop_loss), 'take_profit': float(take_profit)}
+                            else:
+                                pf['positions'][ticker] = {'qty': position_size, 'avg_price': exec_price, 'stop_loss': float(stop_loss), 'take_profit': float(take_profit)}
+                            
+                            pf['history'].append({
+                                'date': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                'action': 'BUY',
+                                'ticker': ticker,
+                                'qty': position_size,
+                                'price': exec_price,
+                                'total': total_cost
+                            })
+                            save_portfolio(pf)
+                            get_global_auto_trader().sync_portfolio_snapshot(pf)
+                            st.success(f"Ordre exécuté virtuellement ! {position_size} actions {ticker} achetées (Slippage et Frais inclus).")
+                        else:
+                            st.error("Fonds insuffisants dans le Paper Trading.")
             elif prob < 0.45:
                 if st.button("🔴 Liquider Position (Paper Trading)", key=f"exec_paper_sell_{ticker}"):
                     pf = load_portfolio()
@@ -487,28 +557,53 @@ def run_single_mode(ticker, period, interval, initial_capital, optimize_model, u
                         pf['positions'] = {}
                     if not isinstance(pf.get('history'), list):
                         pf['history'] = []
-                    if ticker in pf['positions'] and pf['positions'][ticker].get('qty', 0) > 0:
-                        qty = pf['positions'][ticker]['qty']
-                        
-                        # Simulation Event-Driven (Slippage + Commissions)
-                        exec_price = current_price * 0.9990 # -0.10% Slippage
-                        gross_revenue = qty * exec_price
-                        commission = gross_revenue * 0.0005 # -0.05% Frais
-                        net_revenue = gross_revenue - commission
-                        
-                        pf['cash'] += net_revenue
-                        pf['history'].append({
-                            'date': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                            'action': 'SELL',
-                            'ticker': ticker,
-                            'qty': qty,
-                            'price': exec_price,
-                            'total': net_revenue,
-                            'pnl': net_revenue - (qty * pf['positions'][ticker]['avg_price'])
-                        })
-                        del pf['positions'][ticker]
-                        save_portfolio(pf)
-                        st.success(f"Position liquidée virtuellement ! {qty} actions {ticker} vendues (Slippage et Frais déduits).")
+                    pos_key = ticker if ticker in pf['positions'] else normalize_symbol_for_alpaca(ticker)
+                    if pos_key in pf['positions'] and pf['positions'][pos_key].get('qty', 0) > 0:
+                        qty = pf['positions'][pos_key]['qty']
+                        alp_res = _route_manual_order_via_alpaca(pos_key, "sell", qty, current_price, close_full=True)
+                        if alp_res is not None:
+                            ok_alp, alp_order, alp_msg, exec_price = alp_res
+                            if not ok_alp:
+                                st.error(f"❌ Échec liquidation Alpaca : {alp_msg}")
+                            else:
+                                net_revenue = qty * exec_price
+                                pf['cash'] += net_revenue
+                                pf['history'].append({
+                                    'date': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                    'action': 'SELL (Alpaca)',
+                                    'ticker': normalize_symbol_for_alpaca(pos_key),
+                                    'qty': qty,
+                                    'price': exec_price,
+                                    'total': net_revenue,
+                                    'pnl': net_revenue - (qty * pf['positions'][pos_key]['avg_price']),
+                                    'alpaca_order_id': alp_order.get('id', ''),
+                                    'broker': 'ALPACA',
+                                })
+                                del pf['positions'][pos_key]
+                                save_portfolio(pf)
+                                get_global_auto_trader().sync_portfolio_snapshot(pf)
+                                st.success(f"🦙 {alp_msg}")
+                        else:
+                            # Simulation Event-Driven (Slippage + Commissions)
+                            exec_price = current_price * 0.9990 # -0.10% Slippage
+                            gross_revenue = qty * exec_price
+                            commission = gross_revenue * 0.0005 # -0.05% Frais
+                            net_revenue = gross_revenue - commission
+                            
+                            pf['cash'] += net_revenue
+                            pf['history'].append({
+                                'date': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                'action': 'SELL',
+                                'ticker': pos_key,
+                                'qty': qty,
+                                'price': exec_price,
+                                'total': net_revenue,
+                                'pnl': net_revenue - (qty * pf['positions'][pos_key]['avg_price'])
+                            })
+                            del pf['positions'][pos_key]
+                            save_portfolio(pf)
+                            get_global_auto_trader().sync_portfolio_snapshot(pf)
+                            st.success(f"Position liquidée virtuellement ! {qty} actions {pos_key} vendues (Slippage et Frais déduits).")
                     else:
                         st.warning("Aucune position ouverte sur ce titre.")
 
@@ -1022,8 +1117,17 @@ def run_single_mode(ticker, period, interval, initial_capital, optimize_model, u
                     else:
                         fitted_xgb = trader.xgb_model
                     explainer = shap.TreeExplainer(fitted_xgb)
-                    shap_features = getattr(trader, "features", features)
-                    shap_values = explainer.shap_values(last_row.reindex(columns=shap_features, fill_value=0.0))
+                    shap_features = (
+                        trader._resolve_expected_features(features)
+                        if hasattr(trader, "_resolve_expected_features")
+                        else (getattr(trader, "features", None) or features)
+                    )
+                    X_shap = (
+                        last_row.reindex(columns=shap_features, fill_value=0.0)
+                        .replace([np.inf, -np.inf], 0.0)
+                        .fillna(0.0)
+                    )
+                    shap_values = explainer.shap_values(X_shap)
                     
                     if isinstance(shap_values, list):
                         sv = shap_values[1][0]
@@ -1222,24 +1326,59 @@ def run_portfolio_mode(tickers, period, interval, initial_capital, optimize_mode
                                         current_price = df_last['Close'].dropna().iloc[-1]
                                         if isinstance(current_price, pd.Series):
                                             current_price = current_price.iloc[0]
-                                        exec_price = float(current_price) * 1.001
-                                        qty = amount / exec_price
-                                        commission = amount * 0.0005
-                                        pf['cash'] -= (amount + commission)
-                                        if t in pf['positions']:
-                                            old_qty = pf['positions'][t]['qty']
-                                            old_avg = pf['positions'][t]['avg_price']
-                                            pf['positions'][t]['avg_price'] = ((old_qty * old_avg) + (qty * exec_price)) / (old_qty + qty)
-                                            pf['positions'][t]['qty'] += qty
+                                        px_raw = float(current_price)
+                                        qty_raw = round(amount / px_raw, 4) if px_raw > 0 else 0.0
+                                        alp_res = _route_manual_order_via_alpaca(t, "buy", qty_raw, px_raw)
+                                        if alp_res is not None:
+                                            ok_alp, alp_order, alp_msg, exec_price = alp_res
+                                            if not ok_alp:
+                                                st.error(f"❌ Échec ordre Alpaca : {alp_msg}")
+                                            else:
+                                                qty = qty_raw
+                                                total_bl = qty * exec_price
+                                                pf['cash'] = max(0.0, pf.get('cash', 0.0) - total_bl)
+                                                if t in pf['positions']:
+                                                    old_qty = pf['positions'][t]['qty']
+                                                    old_avg = pf['positions'][t]['avg_price']
+                                                    pf['positions'][t]['avg_price'] = ((old_qty * old_avg) + (qty * exec_price)) / (old_qty + qty)
+                                                    pf['positions'][t]['qty'] += qty
+                                                    pf['positions'][t]['broker'] = 'ALPACA'
+                                                else:
+                                                    pf['positions'][t] = {'qty': qty, 'avg_price': exec_price, 'broker': 'ALPACA'}
+                                                pf['history'].append({
+                                                    'date': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                                    'action': 'BUY (BL Alpaca)',
+                                                    'ticker': normalize_symbol_for_alpaca(t),
+                                                    'qty': qty,
+                                                    'price': exec_price,
+                                                    'total': total_bl,
+                                                    'pnl': 0.0,
+                                                    'alpaca_order_id': alp_order.get('id', ''),
+                                                    'broker': 'ALPACA',
+                                                })
+                                                save_portfolio(pf)
+                                                get_global_auto_trader().sync_portfolio_snapshot(pf)
+                                                st.toast(f"🦙 {alp_msg}", icon="✅")
                                         else:
-                                            pf['positions'][t] = {'qty': qty, 'avg_price': exec_price}
-                                        pf['history'].append({
-                                            'date': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                                            'action': 'BUY (Action indiv. BL)',
-                                            'ticker': t, 'qty': qty, 'price': exec_price, 'total': amount + commission, 'pnl': 0.0
-                                        })
-                                        save_portfolio(pf)
-                                        st.toast(f"✅ {t} ajouté au portefeuille avec succès !", icon="✅")
+                                            exec_price = px_raw * 1.001
+                                            qty = amount / exec_price
+                                            commission = amount * 0.0005
+                                            pf['cash'] -= (amount + commission)
+                                            if t in pf['positions']:
+                                                old_qty = pf['positions'][t]['qty']
+                                                old_avg = pf['positions'][t]['avg_price']
+                                                pf['positions'][t]['avg_price'] = ((old_qty * old_avg) + (qty * exec_price)) / (old_qty + qty)
+                                                pf['positions'][t]['qty'] += qty
+                                            else:
+                                                pf['positions'][t] = {'qty': qty, 'avg_price': exec_price}
+                                            pf['history'].append({
+                                                'date': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                                'action': 'BUY (Action indiv. BL)',
+                                                'ticker': t, 'qty': qty, 'price': exec_price, 'total': amount + commission, 'pnl': 0.0
+                                            })
+                                            save_portfolio(pf)
+                                            get_global_auto_trader().sync_portfolio_snapshot(pf)
+                                            st.toast(f"✅ {t} ajouté au portefeuille avec succès !", icon="✅")
                                     except Exception as e:
                                         st.error(f"Erreur d'exécution: {e}")
                     idx += 1
@@ -1458,6 +1597,14 @@ def page_strategy_academy():
 def page_paper_trading():
     st.title("🕹️ Simulateur Paper Trading")
     st.markdown("Exécutez vos stratégies en conditions réelles sans risquer votre argent. Solde de départ : **100 000 $**.")
+    _alp_broker = get_global_alpaca_broker()
+    if _alp_broker.is_active():
+        _alp_cfg = _alp_broker.get_config()
+        st.info(
+            f"🦙 **Routage Alpaca {'PAPER' if _alp_cfg.paper else 'LIVE'} actif** : "
+            "vos ordres manuels et liquidations sont exécutés sur Alpaca Markets. "
+            "Consultez le miroir complet dans **🦙 Alpaca Broker (Miroir & API)**."
+        )
     
     pf = load_portfolio()
     if not isinstance(pf.get('positions'), dict):
@@ -1517,26 +1664,52 @@ def page_paper_trading():
                 st.markdown("---")
                 
                 if st.button(f"🔴 Liquider {t} au marché", key=f"liq_{t}"):
-                    # Simulation Event-Driven (Slippage + Commissions)
-                    exec_price = current_price * 0.9990 # -0.10% Slippage
-                    gross_revenue = qty * exec_price
-                    commission = gross_revenue * 0.0005 # -0.05% Frais
-                    net_revenue = gross_revenue - commission
-                    
-                    pf['cash'] += net_revenue
-                    pf['history'].append({
-                        'date': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                        'action': 'SELL (Manual)',
-                        'ticker': t,
-                        'qty': qty,
-                        'price': exec_price,
-                        'total': net_revenue,
-                        'pnl': net_revenue - (qty * avg_price)
-                    })
-                    del pf['positions'][t]
-                    save_portfolio(pf)
-                    st.success(f"Position {t} liquidée avec succès (Slippage et Frais déduits) !")
-                    st.rerun()
+                    alp_res = _route_manual_order_via_alpaca(t, "sell", qty, current_price, close_full=True)
+                    if alp_res is not None:
+                        ok_alp, alp_order, alp_msg, exec_price = alp_res
+                        if not ok_alp:
+                            st.error(f"❌ Échec liquidation Alpaca : {alp_msg}")
+                        else:
+                            net_revenue = qty * exec_price
+                            pf['cash'] += net_revenue
+                            pf['history'].append({
+                                'date': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                'action': 'SELL (Manual Alpaca)',
+                                'ticker': normalize_symbol_for_alpaca(t),
+                                'qty': qty,
+                                'price': exec_price,
+                                'total': net_revenue,
+                                'pnl': net_revenue - (qty * avg_price),
+                                'alpaca_order_id': alp_order.get('id', ''),
+                                'broker': 'ALPACA',
+                            })
+                            del pf['positions'][t]
+                            save_portfolio(pf)
+                            get_global_auto_trader().sync_portfolio_snapshot(pf)
+                            st.success(f"🦙 {alp_msg}")
+                            st.rerun()
+                    else:
+                        # Simulation Event-Driven (Slippage + Commissions)
+                        exec_price = current_price * 0.9990 # -0.10% Slippage
+                        gross_revenue = qty * exec_price
+                        commission = gross_revenue * 0.0005 # -0.05% Frais
+                        net_revenue = gross_revenue - commission
+                        
+                        pf['cash'] += net_revenue
+                        pf['history'].append({
+                            'date': datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            'action': 'SELL (Manual)',
+                            'ticker': t,
+                            'qty': qty,
+                            'price': exec_price,
+                            'total': net_revenue,
+                            'pnl': net_revenue - (qty * avg_price)
+                        })
+                        del pf['positions'][t]
+                        save_portfolio(pf)
+                        get_global_auto_trader().sync_portfolio_snapshot(pf)
+                        st.success(f"Position {t} liquidée avec succès (Slippage et Frais déduits) !")
+                        st.rerun()
     else:
         st.info("Aucune position ouverte actuellement. Utilisez le Terminal de Trading pour acheter.")
         
@@ -1553,6 +1726,7 @@ def page_paper_trading():
         
     if st.button("⚠️ Réinitialiser le compte (Remise à 100 000 $)", key="btn_reset_equity_portfolio"):
         reset_portfolio()
+        get_global_auto_trader().reset_session_state()
         st.success("Compte réinitialisé.")
         st.rerun()
 
@@ -2584,6 +2758,48 @@ def _fetch_live_price_fast(symbol):
     return None
 
 
+def _resolve_real_company_name(symbol, df_view=None, allow_yf=True):
+    """Résout le nom réel d'une action (CSV session, tableau, WatchList/, MAJOR_STOCKS, Yahoo)."""
+    sym = str(symbol or "").strip()
+    if not sym:
+        return ""
+
+    name_map = {}
+    sess_map = st.session_state.get("auto_symbol_name_map")
+    if isinstance(sess_map, dict):
+        name_map.update(sess_map)
+
+    if df_view is not None and isinstance(df_view, pd.DataFrame) and not df_view.empty:
+        if "Symbole" in df_view.columns and "Nom" in df_view.columns:
+            for s_val, n_val in zip(df_view["Symbole"], df_view["Nom"]):
+                s_str = str(s_val or "").strip()
+                n_str = str(n_val or "").strip()
+                if s_str and n_str and s_str not in name_map:
+                    name_map[s_str] = n_str
+
+    wl_map = st.session_state.get("watchlist_csv_name_map")
+    if wl_map is None:
+        wl_map = {}
+        try:
+            csv_files = list_watchlist_csv_files()
+            if csv_files:
+                bundle = load_tickers_from_csv_files(csv_files)
+                for e in bundle.get("entries", []):
+                    e_sym = str(e.get("symbol", "")).strip()
+                    e_name = str(e.get("name", "")).strip()
+                    if e_sym and e_name:
+                        wl_map[e_sym] = e_name
+        except Exception:
+            wl_map = {}
+        st.session_state["watchlist_csv_name_map"] = wl_map
+
+    for k, v in wl_map.items():
+        if k not in name_map:
+            name_map[k] = v
+
+    return get_real_company_name(sym, extra_name_map=name_map, fetch_yahoo=allow_yf)
+
+
 def _extract_technical_snapshot(sym, df, trader=None, prob_buy=None):
     """Extrait un instantané propre des indicateurs techniques clés sur la dernière bougie t."""
     if df is None or df.empty:
@@ -2633,7 +2849,7 @@ def _extract_technical_snapshot(sym, df, trader=None, prob_buy=None):
 
     return {
         "Symbole": sym,
-        "Nom": get_company_name_from_yahoo(sym),
+        "Nom": _resolve_real_company_name(sym, allow_yf=False),
         "Cours ($)": close_v,
         "Tendance SMA200": trend_lbl,
         "Écart SMA20 (%)": _f("SMA_20_Ratio", 100.0, 2),
@@ -3453,11 +3669,18 @@ def _render_technical_inspector_body(universe_symbols=None, period="5y", interva
                     "2 ans (504j)": 504,
                     "Tout": None,
                 }
-                hc1, hc2 = st.columns([2, 1])
+                hc1, hc_name, hc2 = st.columns([1.4, 1.8, 1.1])
                 sel_hist_sym = hc1.selectbox(
                     "Action à analyser en détail",
                     options=avail_hist_syms,
                     key="tech_insp_exp_hist_sym",
+                )
+                real_company_name = _resolve_real_company_name(sel_hist_sym, df_view=df_view, allow_yf=True)
+                st.session_state["tech_insp_exp_hist_real_name"] = real_company_name
+                hc_name.text_input(
+                    "Nom réel de l'action",
+                    disabled=True,
+                    key="tech_insp_exp_hist_real_name",
                 )
                 sel_win_lbl = hc2.selectbox(
                     "Fenêtre d'affichage",
@@ -3514,7 +3737,12 @@ def _render_technical_inspector_body(universe_symbols=None, period="5y", interva
                     n_rows = 1 + len(sel_oscs)
                     row_heights = [1.0] if n_rows == 1 else [0.46] + [round(0.54 / len(sel_oscs), 4)] * len(sel_oscs)
                     v_sp = 0.03 if n_rows == 1 else min(0.045, 0.35 / (n_rows - 1))
-                    sub_titles = [f"{sel_hist_sym} — Cours & Superpositions"] + sel_oscs
+                    hist_title_lbl = (
+                        f"{sel_hist_sym} — {real_company_name}"
+                        if real_company_name and real_company_name.upper() != sel_hist_sym.upper()
+                        else sel_hist_sym
+                    )
+                    sub_titles = [f"{hist_title_lbl} — Cours & Superpositions"] + sel_oscs
 
                     fig_hist = make_subplots(
                         rows=n_rows,
@@ -3783,6 +4011,13 @@ def page_auto_trading(sidebar_tickers=None, sidebar_csv_files=None):
     engine = get_global_auto_trader()
     saved_cfg = load_auto_trader_config()
     status = engine.get_status()
+    _alp_auto_summary = status.get("alpaca") or {}
+    if _alp_auto_summary.get("active"):
+        st.info(
+            f"🦙 **Exécution Alpaca {_alp_auto_summary.get('mode_label', 'PAPER')} active** : "
+            "tous les achats, ventes, prises de profit partielles et Kill-Switch réels sont transmis à Alpaca Markets "
+            "(hors mode Dry-Run)."
+        )
 
     # =========================================================================
     # ÉTAPE 1 : SÉLECTION MULTIPLE DES FICHIERS CSV DE TRACKERS
@@ -3876,6 +4111,9 @@ def page_auto_trading(sidebar_tickers=None, sidebar_csv_files=None):
                 })
 
     universe_symbols = [e["symbol"] for e in merged_entries]
+    st.session_state["auto_symbol_name_map"] = {
+        e["symbol"]: e.get("name", "") for e in merged_entries if e.get("symbol")
+    }
     all_csv_sources = list(selected_csv_files) + uploaded_names
 
     c_stat1, c_stat2, c_stat3 = st.columns(3)
@@ -4358,12 +4596,17 @@ def page_auto_trading(sidebar_tickers=None, sidebar_csv_files=None):
                 engine.config = current_cfg
                 engine.register_models(session_models)
                 with st.spinner("Exécution d'un cycle complet d'analyse et d'ordres..."):
-                    report = engine.run_single_cycle()
-                st.success(
-                    f"Cycle #{report['cycle']} terminé : {len(report['sells'])} vente(s), "
-                    f"{len(report['buys'])} achat(s) | Équité : {report['equity']:,.2f} $"
-                )
-                st.rerun()
+                    try:
+                        report = engine.run_single_cycle()
+                    except Exception as exc:
+                        st.error(f"❌ Erreur durant le cycle : {exc}")
+                        report = None
+                if report is not None:
+                    st.success(
+                        f"Cycle #{report['cycle']} terminé : {len(report['sells'])} vente(s), "
+                        f"{len(report['buys'])} achat(s) | Équité : {report['equity']:,.2f} $"
+                    )
+                    st.rerun()
 
     with b5:
         if st.button("🔄 Actualiser", use_container_width=True, key="btn_refresh_autopilot"):
@@ -4468,6 +4711,8 @@ def page_auto_trading(sidebar_tickers=None, sidebar_csv_files=None):
     buy_records = [h for h in pf_history if "BUY" in str(h.get("action", "")).upper()]
     total_realized_pnl_pf = sum(float(h.get("pnl", 0.0) or 0.0) for h in sell_records)
     live_equity = float(pf.get("cash", 0.0)) + total_positions_value
+    if engine.sync_portfolio_snapshot(pf, live_equity=live_equity):
+        status = engine.get_status()
     total_net_pnl = total_realized_pnl_pf + total_unrealized_pnl
     unreal_total_pct = (total_unrealized_pnl / total_invested_cost * 100.0) if total_invested_cost > 0 else 0.0
 
@@ -4497,12 +4742,118 @@ def page_auto_trading(sidebar_tickers=None, sidebar_csv_files=None):
     if status.get("last_error"):
         st.warning(f"⚠️ Dernière erreur moteur : {status['last_error']}")
 
-    tab_pos, tab_anim, tab_rank, tab_trades, tab_logs = st.tabs([
+    notif_summary = status.get("notifications", {}) or {}
+    saved_notif = load_notification_config()
+    active_ch = notif_summary.get("active_channels") or saved_notif.active_channels()
+    notif_badge = (
+        f"🟢 ACTIF ({', '.join(c.upper() for c in active_ch)})"
+        if saved_notif.enabled and active_ch
+        else ("🟡 ACTIVÉ (configurer un canal)" if saved_notif.enabled else "⚪ INACTIF")
+    )
+    with st.expander(f"🔔 Notifications Temps Réel (Telegram & Email SMTP) — {notif_badge}", expanded=False):
+        n_top1, n_top2, n_top3, n_top4, n_top5 = st.columns([1.6, 1, 1.2, 1.3, 1.3])
+        notif_enabled = n_top1.checkbox(
+            "Activer les notifications temps réel",
+            value=bool(saved_notif.enabled),
+            key="notif_master_enabled",
+        )
+        notif_buy = n_top2.checkbox("🟢 Achats", value=bool(saved_notif.notify_on_buy), key="notif_evt_buy")
+        notif_sell = n_top3.checkbox("🔴 Ventes / Kill-Switch", value=bool(saved_notif.notify_on_sell), key="notif_evt_sell")
+        notif_prot = n_top4.checkbox("🛡️ Protections (VIX/DD/BE)", value=bool(saved_notif.notify_on_protection), key="notif_evt_prot")
+        notif_dry = n_top5.checkbox("🧪 Inclure [DRY-RUN]", value=bool(saved_notif.notify_in_dry_run), key="notif_evt_dry")
+
+        col_tg, col_mail = st.columns(2)
+        with col_tg:
+            st.markdown("**📱 Telegram Bot (Mobile instantané)**")
+            tg_enabled = st.checkbox("Activer Telegram", value=bool(saved_notif.telegram_enabled), key="notif_tg_enabled")
+            tg_token = st.text_input(
+                "Bot Token Telegram (@BotFather)",
+                value=str(saved_notif.telegram_bot_token or ""),
+                type="password",
+                key="notif_tg_token",
+                help="Obtenez un token gratuit via @BotFather (/newbot) sur Telegram.",
+            )
+            pending_cid = st.session_state.pop("pending_notif_tg_chat_id", None)
+            if pending_cid:
+                st.session_state["notif_tg_chat_id"] = pending_cid
+            tg_chat_id = st.text_input(
+                "Chat ID Telegram",
+                value=str(saved_notif.telegram_chat_id or ""),
+                key="notif_tg_chat_id",
+                help="Démarrez (/start) votre bot puis cliquez sur 'Détecter mon Chat ID' ci-dessous.",
+            )
+            if st.button("🔍 Détecter mon Chat ID", use_container_width=True, key="btn_detect_tg_chat_id"):
+                ok_cid, found_cid, cid_msg = detect_telegram_chat_id(tg_token)
+                if ok_cid:
+                    st.session_state["pending_notif_tg_chat_id"] = found_cid
+                    st.session_state["notif_tg_detect_feedback"] = ("success", cid_msg)
+                    st.rerun()
+                else:
+                    st.session_state["notif_tg_detect_feedback"] = ("warning", cid_msg)
+            detect_fb = st.session_state.pop("notif_tg_detect_feedback", None)
+            if detect_fb:
+                fb_lvl, fb_txt = detect_fb
+                if fb_lvl == "success":
+                    st.success(fb_txt)
+                else:
+                    st.warning(fb_txt)
+
+        with col_mail:
+            st.markdown("**📧 Email (SMTP TLS / SSL)**")
+            mail_enabled = st.checkbox("Activer Email (SMTP)", value=bool(saved_notif.email_enabled), key="notif_mail_enabled")
+            m1, m2, m3 = st.columns([2, 1, 1])
+            smtp_host = m1.text_input("Serveur SMTP", value=str(saved_notif.smtp_host or "smtp.gmail.com"), key="notif_smtp_host")
+            smtp_port = m2.number_input("Port", min_value=1, max_value=65535, value=int(saved_notif.smtp_port or 587), step=1, key="notif_smtp_port")
+            smtp_tls = m3.checkbox("STARTTLS", value=bool(saved_notif.smtp_use_tls), key="notif_smtp_tls")
+            m4, m5 = st.columns(2)
+            smtp_user = m4.text_input("Identifiant SMTP", value=str(saved_notif.smtp_username or ""), key="notif_smtp_user")
+            smtp_pass = m5.text_input("Mot de passe d'application", value=str(saved_notif.smtp_password or ""), type="password", key="notif_smtp_pass")
+            m6, m7 = st.columns(2)
+            email_from = m6.text_input("Expéditeur (From)", value=str(saved_notif.email_from or ""), key="notif_email_from")
+            email_to = m7.text_input("Destinataire(s) (To)", value=str(saved_notif.email_to or ""), key="notif_email_to", help="Séparez plusieurs adresses par une virgule.")
+
+        notif_cfg_ui = NotificationConfig(
+            enabled=bool(notif_enabled),
+            telegram_enabled=bool(tg_enabled),
+            telegram_bot_token=str(tg_token or "").strip(),
+            telegram_chat_id=str(tg_chat_id or "").strip(),
+            email_enabled=bool(mail_enabled),
+            smtp_host=str(smtp_host or "").strip(),
+            smtp_port=int(smtp_port),
+            smtp_use_tls=bool(smtp_tls),
+            smtp_username=str(smtp_user or "").strip(),
+            smtp_password=str(smtp_pass or ""),
+            email_from=str(email_from or "").strip(),
+            email_to=str(email_to or "").strip(),
+            notify_on_buy=bool(notif_buy),
+            notify_on_sell=bool(notif_sell),
+            notify_on_protection=bool(notif_prot),
+            notify_in_dry_run=bool(notif_dry),
+        )
+
+        nb1, nb2 = st.columns(2)
+        if nb1.button("💾 Enregistrer & Appliquer à chaud", use_container_width=True, key="btn_save_notif_cfg"):
+            save_notification_config(notif_cfg_ui)
+            engine.update_notification_config(notif_cfg_ui, persist=True)
+            st.success("✅ Configuration des notifications enregistrée et appliquée au moteur temps réel.")
+        if nb2.button("🧪 Envoyer une notification de test", use_container_width=True, key="btn_test_notif_cfg"):
+            save_notification_config(notif_cfg_ui)
+            engine.update_notification_config(notif_cfg_ui, persist=True)
+            with st.spinner("Envoi du test sur les canaux actifs..."):
+                test_results = engine.test_notifications(notif_cfg_ui)
+            for ch_name, (ok_ch, detail_ch) in test_results.items():
+                if ok_ch:
+                    st.success(f"✅ [{ch_name.upper()}] {detail_ch}")
+                else:
+                    st.error(f"❌ [{ch_name.upper()}] {detail_ch}")
+
+    tab_pos, tab_anim, tab_rank, tab_trades, tab_logs, tab_notif = st.tabs([
         "📊 Positions Live (Cours, PRU, SL, TP, PnL)",
         "🎬 Animation Graphique Live & Gains/Pertes",
         "🏆 Classement IA (Dernier Scan)",
         "📜 Historique Achats & Ventes",
         "🖥️ Journal d'Exécution (Logs)",
+        "🔔 Journal Notifications",
     ])
 
     with tab_pos:
@@ -4815,6 +5166,19 @@ def page_auto_trading(sidebar_tickers=None, sidebar_csv_files=None):
         else:
             st.info("Journal vide.")
 
+    with tab_notif:
+        n_sent = int(notif_summary.get("sent_count", 0) or 0)
+        n_fail = int(notif_summary.get("failed_count", 0) or 0)
+        nc1, nc2, nc3 = st.columns(3)
+        nc1.metric("Statut Notifications", notif_badge)
+        nc2.metric("Notifications Envoyées", n_sent)
+        nc3.metric("Échecs d'Envoi", n_fail)
+        notif_hist = notif_summary.get("history", []) or []
+        if notif_hist:
+            st.dataframe(pd.DataFrame(notif_hist), use_container_width=True, hide_index=True)
+        else:
+            st.info("Aucune notification envoyée pour le moment. Configurez Telegram ou Email ci-dessus et testez avec 🧪.")
+
     # Auto-refresh optionnel pour suivre les cours et animations en temps réel
     auto_refresh = st.checkbox(
         "🔄 Rafraîchissement automatique en temps réel (toutes les 15s)",
@@ -4970,6 +5334,464 @@ else:
         st.session_state[f"wl_fallback_open_{target_context}"] = True
 
 
+def _render_link_btn(label, url, use_container_width=True):
+    """Affiche un bouton ouvrant une URL externe dans un nouvel onglet."""
+    if hasattr(st, "link_button"):
+        st.link_button(label, url, use_container_width=use_container_width)
+    else:
+        st.markdown(f"[{label}]({url})")
+
+
+def page_alpaca_broker():
+    st.title("🦙 Alpaca Broker — Miroir Temps Réel & Exécution API")
+    st.markdown(
+        "Connectez votre compte **Alpaca Markets** (Paper Fictif à **100 000 €** ou Live) pour "
+        "exécuter tous vos **achats et ventes** (en mode **Manuel** et **Automatique**) directement via l'API Alpaca "
+        "et consulter ici le **miroir temps réel** de votre portefeuille."
+    )
+
+    broker = get_global_alpaca_broker()
+    saved_cfg = load_alpaca_config()
+    eff_cfg = saved_cfg.resolve_with_env()
+
+    # -------------------------------------------------------------------------
+    # Accès direct à Alpaca.com avec les identifiants utilisateur
+    # -------------------------------------------------------------------------
+    st.subheader("🌐 Accès Direct au Site Alpaca.com")
+    l1, l2, l3 = st.columns(3)
+    with l1:
+        _render_link_btn("📊 Ouvrir mon Dashboard Alpaca", eff_cfg.dashboard_url())
+    with l2:
+        _render_link_btn("🔐 Connexion Alpaca (Mes identifiants)", eff_cfg.login_url())
+    with l3:
+        _render_link_btn("🌐 Site officiel alpaca.com", eff_cfg.website_url())
+
+    # -------------------------------------------------------------------------
+    # Configuration API Alpaca & Initialisation 100 000 € fictifs
+    # -------------------------------------------------------------------------
+    cfg_badge = (
+        f"🟢 ACTIF ({'PAPER FICTIF' if eff_cfg.paper else 'LIVE RÉEL'})"
+        if eff_cfg.is_active()
+        else ("🟡 CLÉS SAISIES (inactif)" if eff_cfg.is_configured() else "⚪ NON CONFIGURÉ")
+    )
+    with st.expander(f"🔑 Connexion API Alpaca & Initialisation 100 000 € — {cfg_badge}", expanded=not eff_cfg.is_configured()):
+        top1, top2 = st.columns([1.4, 1.6])
+        alp_enabled = top1.checkbox(
+            "Activer Alpaca pour tous les achats & ventes (Manuel + Autopilot)",
+            value=bool(saved_cfg.enabled),
+            key="alpaca_cfg_enabled",
+            help="Lorsque cette case est cochée, tous les ordres d'achat et de vente du robot passent par l'API Alpaca.",
+        )
+        mode_opts = [
+            "🧪 Compte Fictif (Paper Trading — Recommandé)",
+            "💼 Compte Réel (Live Trading)",
+        ]
+        mode_choice = top2.radio(
+            "Environnement Alpaca",
+            options=mode_opts,
+            index=0 if saved_cfg.paper else 1,
+            horizontal=True,
+            key="alpaca_cfg_mode",
+        )
+        is_paper_mode = mode_choice.startswith("🧪")
+        if not is_paper_mode:
+            st.warning("⚠️ Mode **LIVE (Argent Réel)** sélectionné : vérifiez attentivement vos paramètres de risque.")
+
+        c_k1, c_k2 = st.columns(2)
+        api_key_in = c_k1.text_input(
+            "API Key ID (Alpaca)",
+            value=str(saved_cfg.api_key or ""),
+            key="alpaca_cfg_api_key",
+            help="Récupérez votre Key ID dans Alpaca Paper Dashboard -> API Keys.",
+        )
+        secret_key_in = c_k2.text_input(
+            "API Secret Key (Alpaca)",
+            value=str(saved_cfg.secret_key or ""),
+            type="password",
+            key="alpaca_cfg_secret_key",
+            help="Votre Secret Key privée Alpaca (jamais envoyée sur GitHub).",
+        )
+
+        c_cap1, c_cap2, c_cap3 = st.columns([1.5, 1, 1.2])
+        init_cap_in = c_cap1.number_input(
+            "Capital fictif initial de référence",
+            min_value=1000.0,
+            max_value=10000000.0,
+            value=float(saved_cfg.initial_capital or 100000.0),
+            step=5000.0,
+            key="alpaca_cfg_init_cap",
+        )
+        cur_in = c_cap2.selectbox(
+            "Devise d'affichage",
+            options=["€", "$"],
+            index=0 if str(saved_cfg.display_currency or "€") == "€" else 1,
+            key="alpaca_cfg_currency",
+        )
+        tif_opts = ["day", "gtc"]
+        tif_in = c_cap3.selectbox(
+            "Validité par défaut (Time in Force)",
+            options=tif_opts,
+            index=0 if str(saved_cfg.default_time_in_force or "day") == "day" else 1,
+            key="alpaca_cfg_tif",
+        )
+
+        new_alp_cfg = AlpacaConfig(
+            enabled=bool(alp_enabled),
+            paper=bool(is_paper_mode),
+            api_key=str(api_key_in or "").strip(),
+            secret_key=str(secret_key_in or "").strip(),
+            initial_capital=float(init_cap_in),
+            display_currency=str(cur_in),
+            sync_portfolio_on_trade=True,
+            default_time_in_force=str(tif_in),
+        )
+
+        b1, b2, b3 = st.columns(3)
+        if b1.button("💾 Enregistrer & Appliquer à chaud", use_container_width=True, key="alpaca_btn_save"):
+            broker.update_config(new_alp_cfg, persist=True)
+            st.success("✅ Configuration Alpaca enregistrée et appliquée au robot.")
+            st.rerun()
+        if b2.button("🔌 Tester la connexion Alpaca", use_container_width=True, key="alpaca_btn_test"):
+            broker.update_config(new_alp_cfg, persist=True)
+            with st.spinner("Connexion à l'API Alpaca..."):
+                ok_t, _, msg_t = broker.test_connection(new_alp_cfg)
+            if ok_t:
+                st.success(f"✅ {msg_t}")
+            else:
+                st.error(f"❌ {msg_t}")
+        if b3.button("🔄 Synchroniser Miroir & Portefeuille", use_container_width=True, key="alpaca_btn_sync"):
+            broker.update_config(new_alp_cfg, persist=True)
+            with st.spinner("Synchronisation avec Alpaca..."):
+                ok_s, synced_pf, msg_s = broker.sync_local_portfolio_from_alpaca(load_portfolio, save_portfolio)
+            if ok_s:
+                get_global_auto_trader().sync_portfolio_snapshot(synced_pf)
+                st.success(f"✅ {msg_s}")
+            else:
+                st.error(f"❌ {msg_s}")
+
+        st.divider()
+        st.markdown("**💶 Initialisation du compte Alpaca Paper à 100 000 € fictifs**")
+        init_c1, init_c2 = st.columns([2, 1.5])
+        confirm_init = init_c1.checkbox(
+            "Je confirme vouloir annuler les ordres ouverts, clôturer toutes les positions Alpaca Paper et réinitialiser la référence à 100 000 € fictifs.",
+            key="alpaca_confirm_init_100k",
+        )
+        if init_c2.button(
+            "💶 Initialiser à 100 000 € fictifs",
+            disabled=not confirm_init,
+            use_container_width=True,
+            key="alpaca_btn_init_100k",
+        ):
+            broker.update_config(new_alp_cfg, persist=True)
+            with st.spinner("Initialisation du compte Alpaca Paper à 100 000 € fictifs..."):
+                ok_i, rep_i, msg_i = broker.initialize_paper_account_100k(
+                    target_capital=float(init_cap_in or 100000.0),
+                    display_currency=str(cur_in),
+                )
+            if ok_i:
+                reset_portfolio()
+                get_global_auto_trader().reset_session_state()
+                broker.sync_local_portfolio_from_alpaca(load_portfolio, save_portfolio)
+                st.success(f"✅ {msg_i}")
+                if rep_i.get("needs_dashboard_balance_reset"):
+                    st.info(
+                        "💡 Sur Alpaca Paper, le solde cash exact ne peut pas être réinitialisé via l'API REST : "
+                        "cliquez ci-dessous sur **Ouvrir mon Dashboard Alpaca** puis sur **Reset Account** (ou **Open New Paper Account**) "
+                        f"avec **{float(init_cap_in or 100000.0):,.0f}** si votre cash Alpaca diffère de 100 000."
+                    )
+                    _render_link_btn("🌐 Ouvrir Dashboard Alpaca pour Reset Cash à 100 000", eff_cfg.dashboard_url())
+            else:
+                st.error(f"❌ {msg_i}")
+
+    # -------------------------------------------------------------------------
+    # Miroir Temps Réel d'Alpaca
+    # -------------------------------------------------------------------------
+    st.divider()
+    hdr_c1, hdr_c2 = st.columns([4, 1.3])
+    with hdr_c1:
+        st.subheader("🪞 Miroir Temps Réel du Compte Alpaca")
+    with hdr_c2:
+        st.button("🔄 Actualiser le Miroir", use_container_width=True, key="alpaca_btn_refresh_mirror")
+
+    if not broker.get_config().is_configured():
+        st.info(
+            "Renseignez votre **API Key ID** et votre **API Secret Key** ci-dessus puis cliquez sur "
+            "**💾 Enregistrer & Appliquer à chaud** pour afficher le miroir temps réel de votre compte Alpaca."
+        )
+        return
+
+    with st.spinner("Chargement des données temps réel depuis Alpaca..."):
+        ok_snap, snap, snap_msg = broker.get_mirror_snapshot(orders_limit=150, fills_limit=150)
+
+    if not ok_snap:
+        st.error(f"❌ Impossible de charger le miroir Alpaca : {snap_msg}")
+        return
+
+    acc = snap["account"]
+    kpis = snap["kpis"]
+    cur = kpis.get("display_currency", "€")
+
+    # 2 rangées de KPIs claires
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric(
+        "Compte Alpaca",
+        f"{'🧪 PAPER' if snap['config']['paper'] else '💼 LIVE'} • {acc.get('status', 'OK')}",
+        delta=f"#{acc.get('account_number') or 'N/A'}",
+    )
+    m2.metric("Cash Disponible", f"{kpis['cash']:,.2f} {cur}")
+    m3.metric(
+        "Équité Totale Alpaca",
+        f"{kpis['equity']:,.2f} {cur}",
+        delta=f"{kpis['open_positions_count']} position(s) ouverte(s)",
+    )
+    m4.metric("Pouvoir d'Achat", f"{kpis['buying_power']:,.2f} {cur}")
+
+    n1, n2, n3, n4 = st.columns(4)
+    n1.metric(
+        "P/L Latent (Positions)",
+        f"{kpis['total_unrealized_pl']:+,.2f} {cur}",
+        delta_color="normal" if kpis["total_unrealized_pl"] >= 0 else "inverse",
+    )
+    n2.metric(
+        f"P/L Net vs {kpis['initial_capital']:,.0f} {cur}",
+        f"{kpis['net_pl_vs_initial']:+,.2f} {cur}",
+        delta=f"{kpis['net_pl_vs_initial_pct']:+.2f}%",
+        delta_color="normal" if kpis["net_pl_vs_initial"] >= 0 else "inverse",
+    )
+    n3.metric(
+        "P/L du Jour (Alpaca)",
+        f"{kpis['total_day_pl']:+,.2f} {cur}",
+        delta=f"{kpis['total_day_pl_pct']:+.2f}%",
+        delta_color="normal" if kpis["total_day_pl"] >= 0 else "inverse",
+    )
+    n4.metric(
+        "Volume Total Traité",
+        f"{kpis['total_traded_notional']:,.2f} {cur}",
+        delta=f"{kpis['total_volume_shares']:,.2f} titres • {kpis['filled_buy_orders_count']}A / {kpis['filled_sell_orders_count']}V",
+    )
+
+    tab_pos, tab_orders, tab_manual, tab_hist, tab_logs = st.tabs([
+        "📊 Positions Ouvertes Alpaca",
+        "📜 Achats, Ventes, P/L & Volumes",
+        "🛒 Ordre Manuel Direct Alpaca",
+        "📈 Courbe d'Équité Alpaca",
+        "🖥️ Journal API Alpaca",
+    ])
+
+    with tab_pos:
+        positions = snap["positions"]
+        if positions:
+            pos_rows = []
+            for p in positions:
+                pos_rows.append({
+                    "Symbole": p["symbol"],
+                    "Quantité": round(p["qty"], 4),
+                    "PRU ($)": round(p["avg_entry_price"], 2),
+                    "Cours Live ($)": round(p["current_price"], 2),
+                    "Valeur ($)": round(p["market_value"], 2),
+                    "Coût Base ($)": round(p["cost_basis"], 2),
+                    "P/L Latent ($)": round(p["unrealized_pl"], 2),
+                    "P/L Latent (%)": round(p["unrealized_plpc_pct"], 2),
+                    "P/L Jour ($)": round(p["unrealized_intraday_pl"], 2),
+                })
+            df_alp_pos = pd.DataFrame(pos_rows)
+            st.dataframe(df_alp_pos, use_container_width=True, hide_index=True)
+
+            # Graphique comparatif PRU vs Cours Live
+            fig_alp = go.Figure()
+            syms_alp = [r["Symbole"] for r in pos_rows]
+            fig_alp.add_trace(go.Bar(
+                name="PRU ($)",
+                x=syms_alp,
+                y=[r["PRU ($)"] for r in pos_rows],
+                marker_color="rgba(148, 163, 184, 0.55)",
+            ))
+            fig_alp.add_trace(go.Bar(
+                name="Cours Live ($)",
+                x=syms_alp,
+                y=[r["Cours Live ($)"] for r in pos_rows],
+                marker_color=["#00ff88" if r["P/L Latent ($)"] >= 0 else "#ff4b4b" for r in pos_rows],
+                text=[f"{r['Cours Live ($)']:.2f} ({r['P/L Latent (%)']:+.1f}%)" for r in pos_rows],
+                textposition="outside",
+            ))
+            fig_alp.update_layout(
+                title="Positions Alpaca : PRU vs Cours Actuel",
+                barmode="group",
+                template="plotly_dark",
+                height=350,
+            )
+            st.plotly_chart(fig_alp, use_container_width=True)
+
+            st.markdown("#### 🔴 Actions Rapides de Vente sur Alpaca")
+            ac1, ac2, ac3 = st.columns([2, 1.5, 1.5])
+            sell_sym = ac1.selectbox(
+                "Position à clôturer sur Alpaca",
+                options=syms_alp,
+                key="alpaca_sell_sym",
+            )
+            if ac2.button("🔴 Vendre toute la position sélectionnée", use_container_width=True, key="alpaca_btn_sell_pos"):
+                ok_c, _, msg_c = broker.close_position(sell_sym, source="MIRROR")
+                if ok_c:
+                    broker.sync_local_portfolio_from_alpaca(load_portfolio, save_portfolio)
+                    get_global_auto_trader().sync_portfolio_snapshot(load_portfolio())
+                    st.success(f"✅ {msg_c}")
+                    st.rerun()
+                else:
+                    st.error(f"❌ {msg_c}")
+            if ac3.button("🚨 Tout Liquider sur Alpaca", use_container_width=True, key="alpaca_btn_liq_all"):
+                ok_la, _, msg_la = broker.close_all_positions(cancel_orders=True, source="MIRROR_KILL")
+                if ok_la:
+                    broker.sync_local_portfolio_from_alpaca(load_portfolio, save_portfolio)
+                    get_global_auto_trader().sync_portfolio_snapshot(load_portfolio())
+                    st.warning(msg_la)
+                    st.rerun()
+                else:
+                    st.error(f"❌ {msg_la}")
+        else:
+            st.info("Aucune position ouverte actuellement sur votre compte Alpaca.")
+
+    with tab_orders:
+        st.markdown("#### 🧾 Synthèse Achats, Ventes, Volumes & P/L par Action (FIFO)")
+        per_sym_rows = snap.get("per_symbol_summary", [])
+        if per_sym_rows:
+            st.dataframe(pd.DataFrame(per_sym_rows), use_container_width=True, hide_index=True)
+        else:
+            st.info("Aucune transaction exécutée sur Alpaca pour le moment.")
+
+        st.divider()
+        st.markdown("#### 📋 Historique des Ordres Alpaca (Achetés & Vendus)")
+        orders = snap.get("orders", [])
+        side_filter = st.radio(
+            "Filtrer les ordres",
+            options=["Tous", "Achats (BUY)", "Ventes (SELL)", "Exécutés (filled)"],
+            horizontal=True,
+            key="alpaca_orders_filter",
+        )
+        filtered_orders = orders
+        if side_filter.startswith("Achats"):
+            filtered_orders = [o for o in orders if o.get("side") == "buy"]
+        elif side_filter.startswith("Ventes"):
+            filtered_orders = [o for o in orders if o.get("side") == "sell"]
+        elif side_filter.startswith("Exécutés"):
+            filtered_orders = [o for o in orders if o.get("status") == "filled"]
+
+        if filtered_orders:
+            ord_rows = []
+            for o in filtered_orders:
+                ord_rows.append({
+                    "Date": (o.get("filled_at") or o.get("created_at") or "")[:19].replace("T", " "),
+                    "Sens": "🟢 BUY" if o.get("side") == "buy" else "🔴 SELL",
+                    "Symbole": o.get("symbol"),
+                    "Statut": o.get("status"),
+                    "Type": o.get("type"),
+                    "Qté Demandée": o.get("qty"),
+                    "Qté Exécutée": o.get("filled_qty"),
+                    "Prix Moyen ($)": round(o.get("filled_avg_price", 0.0), 4),
+                    "Volume ($)": round(o.get("notional_executed", 0.0), 2),
+                    "Order ID": o.get("id"),
+                })
+            df_ord = pd.DataFrame(ord_rows)
+            st.dataframe(df_ord, use_container_width=True, hide_index=True)
+            st.download_button(
+                "📥 Exporter les ordres Alpaca (CSV)",
+                data=df_ord.to_csv(index=False).encode("utf-8"),
+                file_name="alpaca_orders_mirror.csv",
+                mime="text/csv",
+                key="alpaca_dl_orders",
+            )
+        else:
+            st.info("Aucun ordre correspondant à ce filtre.")
+
+        fills = snap.get("fills", [])
+        if fills:
+            st.markdown("#### ⚡ Exécutions Détaillées (FILL Activities)")
+            fill_rows = [
+                {
+                    "Date": str(fl.get("transaction_time") or "")[:19].replace("T", " "),
+                    "Sens": "🟢 BUY" if fl.get("side") == "buy" else "🔴 SELL",
+                    "Symbole": fl.get("symbol"),
+                    "Quantité": fl.get("qty"),
+                    "Prix ($)": round(fl.get("price", 0.0), 4),
+                    "Volume ($)": round(fl.get("amount", 0.0), 2),
+                    "Order ID": fl.get("order_id"),
+                }
+                for fl in fills
+            ]
+            st.dataframe(pd.DataFrame(fill_rows), use_container_width=True, hide_index=True)
+
+    with tab_manual:
+        st.markdown("#### 🛒 Passer un Ordre Manuel Direct sur Alpaca")
+        if not broker.is_active():
+            st.warning(
+                "Activez d'abord la case **Activer Alpaca pour tous les achats & ventes** dans le panneau ci-dessus "
+                "pour envoyer un ordre."
+            )
+        mc1, mc2, mc3, mc4 = st.columns([1.4, 1.2, 1, 1.2])
+        man_sym = mc1.text_input("Symbole US (ex: AAPL, NVDA, MSFT)", value="AAPL", key="alpaca_man_sym")
+        man_side = mc2.radio("Sens", options=["BUY (Achat)", "SELL (Vente)"], horizontal=True, key="alpaca_man_side")
+        man_qty = mc3.number_input("Quantité", min_value=0.01, max_value=100000.0, value=1.0, step=1.0, key="alpaca_man_qty")
+        man_type = mc4.selectbox("Type d'ordre", options=["market", "limit"], index=0, key="alpaca_man_type")
+        man_limit = None
+        if man_type == "limit":
+            man_limit = st.number_input("Prix Limite ($)", min_value=0.01, value=100.0, step=0.5, key="alpaca_man_limit")
+
+        if st.button("🚀 Envoyer l'ordre sur Alpaca", use_container_width=True, key="alpaca_btn_manual_order"):
+            side_val = "buy" if man_side.startswith("BUY") else "sell"
+            with st.spinner("Transmission de l'ordre à Alpaca..."):
+                ok_mo, _, msg_mo = broker.submit_order(
+                    symbol=man_sym,
+                    side=side_val,
+                    qty=float(man_qty),
+                    order_type=man_type,
+                    limit_price=man_limit,
+                    source="MANUAL_ALPACA_PAGE",
+                )
+            if ok_mo:
+                broker.sync_local_portfolio_from_alpaca(load_portfolio, save_portfolio)
+                get_global_auto_trader().sync_portfolio_snapshot(load_portfolio())
+                st.success(f"✅ {msg_mo}")
+                st.rerun()
+            else:
+                st.error(f"❌ {msg_mo}")
+
+    with tab_hist:
+        hc1, hc2 = st.columns(2)
+        hist_period = hc1.selectbox("Période Alpaca", options=["1D", "1W", "1M", "3M", "1A"], index=2, key="alpaca_hist_period")
+        hist_tf = hc2.selectbox(
+            "Granularité",
+            options=["1D", "1H", "15Min", "5Min"],
+            index=0 if hist_period in ("1M", "3M", "1A") else 1,
+            key="alpaca_hist_tf",
+        )
+        ok_ph, ph_data, ph_msg = broker.get_portfolio_history(period=hist_period, timeframe=hist_tf)
+        if ok_ph and ph_data.get("rows"):
+            df_ph = pd.DataFrame(ph_data["rows"])
+            fig_ph = go.Figure()
+            fig_ph.add_trace(go.Scatter(
+                x=df_ph["time"],
+                y=df_ph["equity"],
+                mode="lines+markers",
+                name="Équité Alpaca ($)",
+                line=dict(color="#00ff88", width=2),
+            ))
+            fig_ph.update_layout(
+                title=f"Courbe d'Équité Officielle Alpaca ({hist_period} / {hist_tf})",
+                template="plotly_dark",
+                height=360,
+            )
+            st.plotly_chart(fig_ph, use_container_width=True)
+            st.dataframe(df_ph.tail(50).iloc[::-1], use_container_width=True, hide_index=True)
+        else:
+            st.info(f"Historique d'équité Alpaca indisponible pour cette fenêtre ({ph_msg}).")
+
+    with tab_logs:
+        api_logs = broker.get_api_log(limit=100)
+        if api_logs:
+            st.dataframe(pd.DataFrame(api_logs), use_container_width=True, hide_index=True)
+        else:
+            st.info("Aucun appel API enregistré dans cette session.")
+
+
 # --- FONCTION PRINCIPALE ---
 def main():
     if "portfolios_synced" not in st.session_state:
@@ -4997,9 +5819,17 @@ def main():
             _auto_engine.stop()
             st.rerun()
 
+    _alp_sb = get_global_alpaca_broker()
+    if _alp_sb.is_active():
+        if _alp_sb.get_config().paper:
+            st.sidebar.success("🦙 Alpaca PAPER ACTIF")
+        else:
+            st.sidebar.warning("⚠️ Alpaca LIVE ACTIF")
+
     menu = st.sidebar.radio("Sélectionnez un module :", [
         "📈 Terminal de Trading",
         "⚡ Mode Trading Automatique (Autopilot)",
+        "🦙 Alpaca Broker (Miroir & API)",
         "🕹️ Paper Trading (Virtuel)",
         "🕹️ Paper Trading (Options)",
         "⏪ Backtester Systématique (Options)",
@@ -5164,6 +5994,8 @@ def main():
             
     elif menu == "⚡ Mode Trading Automatique (Autopilot)":
         page_auto_trading(sidebar_tickers=tickers, sidebar_csv_files=selected_sidebar_csvs)
+    elif menu == "🦙 Alpaca Broker (Miroir & API)":
+        page_alpaca_broker()
     elif menu == "🕹️ Paper Trading (Virtuel)":
         page_paper_trading()
     elif menu == "🕹️ Paper Trading (Options)":
