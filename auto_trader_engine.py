@@ -55,6 +55,7 @@ from notifications import (
 from alpaca_broker import (
     AlpacaBrokerClient,
     get_global_alpaca_broker,
+    normalize_symbol_for_alpaca,
 )
 from tickers_db import parse_and_validate_watchlist_csv
 
@@ -775,7 +776,11 @@ class AutoTraderEngine:
         """
         cycle_start = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         cfg = self.config
-        if self._use_alpaca_execution(cfg.dry_run):
+        use_alpaca_live = self._use_alpaca_execution(cfg.dry_run)
+        pending_buy_syms = set()
+        pending_sell_syms = set()
+        open_alpaca_orders: List[Dict[str, Any]] = []
+        if use_alpaca_live:
             ok_sync, _, sync_msg = self._broker.sync_local_portfolio_from_alpaca(
                 load_portfolio,
                 save_portfolio,
@@ -783,6 +788,11 @@ class AutoTraderEngine:
             )
             if not ok_sync:
                 self._log("WARN", f"Synchronisation Alpaca pré-cycle ignorée : {sync_msg}")
+            ok_oo, oo_info, _ = self._broker.get_open_orders_summary()
+            if ok_oo:
+                pending_buy_syms = set(oo_info.get("pending_buy_symbols") or ())
+                pending_sell_syms = set(oo_info.get("pending_sell_symbols") or ())
+                open_alpaca_orders = list(oo_info.get("open_orders") or [])
         pf = self._load_pf()
         if not isinstance(pf.get("positions"), dict):
             pf["positions"] = {}
@@ -915,7 +925,11 @@ class AutoTraderEngine:
                     )
                 else:
                     alp_order_id = ""
-                    use_alpaca = self._use_alpaca_execution(cfg.dry_run)
+                    use_alpaca = use_alpaca_live
+                    alp_sym_norm = normalize_symbol_for_alpaca(sym)
+                    if use_alpaca and alp_sym_norm in pending_sell_syms:
+                        self._log("INFO", f"[ALPACA] Ordre de vente déjà en attente pour {sym}, doublon évité.", ticker=sym)
+                        continue
                     if use_alpaca:
                         ok_alp, alp_order, alp_msg = self._broker.close_position(sym, source="AUTOPILOT")
                         if not ok_alp:
@@ -924,7 +938,14 @@ class AutoTraderEngine:
                             self._log("WARN", f"[ALPACA] Échec vente {sym}: {alp_msg}", ticker=sym)
                             continue
                         alp_order_id = str(alp_order.get("id") or "")
+                        alp_status = str(alp_order.get("status") or "").lower()
                         exec_px_alp = float(alp_order.get("filled_avg_price") or 0.0) or current_price
+                        if alp_status and alp_status != "filled":
+                            pending_sell_syms.add(alp_sym_norm)
+                            self._log("SELL", f"[ALPACA] Vente EN ATTENTE ({alp_status}) {qty:.2f} {sym} @ ~{exec_px_alp:.2f} $ — {sell_reason}", ticker=sym)
+                            self._record_trade_event("SELL (PENDING ALPACA)", sym, qty, exec_px_alp, f"[ALPACA {alp_status}] {sell_reason}", pnl=est_pnl, dry_run=False)
+                            sells_executed.append({"symbol": sym, "qty": qty, "price": exec_px_alp, "pnl": est_pnl, "reason": sell_reason, "status": alp_status})
+                            continue
                         ok, msg = execute_equity_trade(pf, sym, qty, "SELL", exec_px_alp, slippage=0.0, commission=0.0)
                     else:
                         exec_px_alp = current_price
@@ -1004,14 +1025,25 @@ class AutoTraderEngine:
                     )
                 else:
                     alp_order_id = ""
-                    use_alpaca = self._use_alpaca_execution(cfg.dry_run)
+                    use_alpaca = use_alpaca_live
+                    alp_sym_norm = normalize_symbol_for_alpaca(sym)
+                    if use_alpaca and alp_sym_norm in pending_sell_syms:
+                        self._log("INFO", f"[ALPACA] Ordre de vente partielle déjà en attente pour {sym}, doublon évité.", ticker=sym)
+                        continue
                     if use_alpaca:
                         ok_alp, alp_order, alp_msg = self._broker.submit_order(sym, "sell", partial_qty, source="AUTOPILOT")
                         if not ok_alp:
                             self._log("WARN", f"[ALPACA] Échec vente partielle {sym}: {alp_msg}", ticker=sym)
                             continue
                         alp_order_id = str(alp_order.get("id") or "")
+                        alp_status = str(alp_order.get("status") or "").lower()
                         exec_px_alp = float(alp_order.get("filled_avg_price") or 0.0) or current_price
+                        if alp_status and alp_status != "filled":
+                            pending_sell_syms.add(alp_sym_norm)
+                            self._log("SELL", f"[ALPACA] Vente partielle EN ATTENTE ({alp_status}) {partial_qty} {sym} @ ~{exec_px_alp:.2f} $ — {partial_reason}", ticker=sym)
+                            self._record_trade_event("SELL (PENDING ALPACA)", sym, partial_qty, exec_px_alp, f"[ALPACA {alp_status}] {partial_reason}", pnl=est_partial_pnl, dry_run=False)
+                            sells_executed.append({"symbol": sym, "qty": partial_qty, "price": exec_px_alp, "pnl": est_partial_pnl, "reason": partial_reason, "status": alp_status})
+                            continue
                         ok, msg = execute_equity_trade(pf, sym, partial_qty, "SELL (Partial TP)", exec_px_alp, slippage=0.0, commission=0.0)
                     else:
                         exec_px_alp = current_price
@@ -1152,6 +1184,7 @@ class AutoTraderEngine:
 
             price_cache[sym] = ev["price"]
             already_held = sym in pf.get("positions", {}) and pf["positions"][sym].get("qty", 0) > 0
+            has_pending_buy = use_alpaca_live and (normalize_symbol_for_alpaca(sym) in pending_buy_syms)
             last_sell = self._last_sell_ts.get(sym, 0.0)
             in_cooldown = (time.time() - last_sell) < cfg.cooldown_sec
 
@@ -1164,6 +1197,9 @@ class AutoTraderEngine:
             if already_held:
                 eligible = False
                 status_note = "EN PORTEFEUILLE"
+            elif has_pending_buy:
+                eligible = False
+                status_note = "ORDRE EN ATTENTE (ALPACA)"
             elif in_cooldown:
                 eligible = False
                 status_note = "COOLDOWN"
@@ -1211,19 +1247,31 @@ class AutoTraderEngine:
         all_rankings.sort(key=lambda x: (x["score"], x["prob_buy_pct"]), reverse=True)
 
         # Exécution des achats jusqu'à max_open_positions en respectant la réserve de cash
+        # et les ordres d'achat Alpaca déjà en attente (ex: hors séance US)
         open_count = sum(1 for p in pf.get("positions", {}).values() if p.get("qty", 0) > 0)
-        slots_available = max(0, cfg.max_open_positions - open_count)
+        held_norm = {normalize_symbol_for_alpaca(k) for k, p in pf.get("positions", {}).items() if p.get("qty", 0) > 0}
+        pending_buy_slots = sum(1 for s in pending_buy_syms if s not in held_norm)
+        slots_available = max(0, cfg.max_open_positions - (open_count + pending_buy_slots))
         min_cash_reserve = equity * (cfg.min_cash_reserve_pct / 100.0)
+        reserved_pending_cash = 0.0
+        for oo in open_alpaca_orders:
+            if oo.get("side") == "buy":
+                oo_sym = oo.get("symbol", "")
+                oo_px = float(price_cache.get(oo_sym, 0.0) or oo.get("limit_price") or 0.0)
+                if oo_px > 0:
+                    reserved_pending_cash += float(oo.get("qty", 0.0)) * oo_px
 
         for cand in candidates:
             if self._stop_event.is_set() or slots_available <= 0:
                 break
 
-            avail_cash = float(pf.get("cash", 0.0)) - min_cash_reserve
+            avail_cash = float(pf.get("cash", 0.0)) - min_cash_reserve - reserved_pending_cash
             if avail_cash <= 0:
                 break
 
             sym = cand["symbol"]
+            if use_alpaca_live and normalize_symbol_for_alpaca(sym) in pending_buy_syms:
+                continue
             target_alloc = min(equity * (effective_pos_pct / 100.0), avail_cash)
             live_buy_px = self._price_fetcher(sym) if cfg.use_live_intraday_price else None
             px = float(live_buy_px) if (live_buy_px is not None and float(live_buy_px) > 0) else cand["price"]
@@ -1268,14 +1316,49 @@ class AutoTraderEngine:
                 )
             else:
                 alp_order_id = ""
-                use_alpaca = self._use_alpaca_execution(cfg.dry_run)
+                use_alpaca = use_alpaca_live
                 if use_alpaca:
                     ok_alp, alp_order, alp_msg = self._broker.submit_order(sym, "buy", qty, source="AUTOPILOT")
                     if not ok_alp:
                         self._log("WARN", f"[ALPACA] Échec achat {sym}: {alp_msg}", ticker=sym)
                         continue
+                    pending_buy_syms.add(normalize_symbol_for_alpaca(sym))
                     alp_order_id = str(alp_order.get("id") or "")
+                    alp_status = str(alp_order.get("status") or "").lower()
                     exec_px_alp = float(alp_order.get("filled_avg_price") or 0.0) or px
+                    if alp_status and alp_status != "filled":
+                        slots_available -= 1
+                        reserved_pending_cash += qty * exec_px_alp
+                        est_sl = (exec_px_alp - 1.5 * atr_val) if (cfg.use_atr_stops and atr_val > 0) else (exec_px_alp * (1.0 - cfg.stop_loss_pct / 100.0) if cfg.stop_loss_pct > 0 else None)
+                        est_tp = (exec_px_alp + 3.0 * atr_val) if (cfg.use_atr_stops and atr_val > 0) else (exec_px_alp * (1.0 + cfg.take_profit_pct / 100.0) if cfg.take_profit_pct > 0 else None)
+                        self._log(
+                            "BUY",
+                            f"[ALPACA] Achat EN ATTENTE ({alp_status}) {qty} {sym} @ ~{exec_px_alp:.2f} $ — exécution à l'ouverture du marché US | {buy_reason}",
+                            ticker=sym,
+                        )
+                        self._record_trade_event("BUY (PENDING ALPACA)", sym, qty, exec_px_alp, f"[ALPACA {alp_status}] {buy_reason}", dry_run=False)
+                        buys_executed.append({"symbol": sym, "qty": qty, "price": exec_px_alp, "score": cand["score"], "reason": buy_reason, "status": alp_status})
+                        self._notifier.notify_order(
+                            action="BUY",
+                            symbol=sym,
+                            company_name=comp_name,
+                            qty=qty,
+                            price=exec_px_alp,
+                            stop_loss=est_sl,
+                            take_profit=est_tp,
+                            atr=atr_val,
+                            score=cand.get("score"),
+                            prob_buy=cand.get("prob_buy"),
+                            market_regime=f"{market_regime_lbl} • EN ATTENTE ({alp_status})",
+                            alloc_pct=effective_pos_pct,
+                            reason=buy_reason,
+                            dry_run=False,
+                            cash_after=max(0.0, float(pf.get("cash", 0.0)) - reserved_pending_cash),
+                            equity_after=equity,
+                            open_positions=open_count + (cfg.max_open_positions - open_count - slots_available),
+                            max_positions=cfg.max_open_positions,
+                        )
+                        continue
                     ok, msg = execute_equity_trade(pf, sym, qty, "BUY", exec_px_alp, current_atr=atr_val, slippage=0.0, commission=0.0)
                 else:
                     exec_px_alp = px

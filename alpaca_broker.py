@@ -625,6 +625,43 @@ class AlpacaBrokerClient:
         orders = [_normalize_order_dict(o) for o in data if isinstance(o, dict)]
         return True, orders, f"{len(orders)} ordre(s) récupéré(s)."
 
+    def get_open_orders_summary(self) -> Tuple[bool, Dict[str, Any], str]:
+        """Retourne les ordres ouverts/en attente sur Alpaca et les ensembles de symboles BUY/SELL."""
+        ok, orders, msg = self.get_orders(status="open", limit=200)
+        if not ok:
+            return False, {
+                "open_orders": [],
+                "pending_buy_symbols": set(),
+                "pending_sell_symbols": set(),
+                "pending_buy_count": 0,
+                "pending_sell_count": 0,
+            }, msg
+        pending_buys = {
+            o["symbol"] for o in orders if o.get("side") == "buy" and o.get("symbol")
+        }
+        pending_sells = {
+            o["symbol"] for o in orders if o.get("side") == "sell" and o.get("symbol")
+        }
+        return True, {
+            "open_orders": orders,
+            "pending_buy_symbols": pending_buys,
+            "pending_sell_symbols": pending_sells,
+            "pending_buy_count": len(pending_buys),
+            "pending_sell_count": len(pending_sells),
+        }, f"{len(orders)} ordre(s) ouvert(s) récupéré(s)."
+
+    def get_clock(self) -> Tuple[bool, Dict[str, Any], str]:
+        """Retourne l'état d'ouverture du marché US via `/v2/clock`."""
+        ok, data, msg = self._request_json("GET", "/v2/clock")
+        if not ok or not isinstance(data, dict):
+            return False, {}, msg
+        return True, {
+            "is_open": bool(data.get("is_open", False)),
+            "next_open": str(data.get("next_open") or ""),
+            "next_close": str(data.get("next_close") or ""),
+            "timestamp": str(data.get("timestamp") or ""),
+        }, "Horloge marché Alpaca récupérée."
+
     def get_fill_activities(self, page_size: int = 100) -> Tuple[bool, List[Dict[str, Any]], str]:
         ok, data, msg = self._request_json(
             "GET",
@@ -707,6 +744,7 @@ class AlpacaBrokerClient:
         limit_price: Optional[float] = None,
         stop_price: Optional[float] = None,
         source: str = "MANUAL",
+        prevent_duplicate_open: bool = True,
     ) -> Tuple[bool, Dict[str, Any], str]:
         cfg = self.get_config().resolve_with_env()
         if not cfg.is_active():
@@ -725,6 +763,25 @@ class AlpacaBrokerClient:
         qty_f = _safe_float(qty, 0.0)
         if qty_f <= 0:
             return False, {}, f"Quantité invalide ({qty}) pour {alp_sym}."
+
+        if prevent_duplicate_open:
+            ok_oo, open_orders, _ = self.get_orders(status="open", limit=200)
+            if ok_oo:
+                for existing_order in open_orders:
+                    if existing_order.get("symbol") == alp_sym and existing_order.get("side") == side_low:
+                        dup_msg = (
+                            f"Ordre {side_low.upper()} déjà en attente sur Alpaca pour {alp_sym} "
+                            f"(statut: {existing_order.get('status')}, ID: {existing_order.get('id')}). Doublon bloqué."
+                        )
+                        self._record_log(
+                            "DUPLICATE_BLOCKED",
+                            alp_sym,
+                            False,
+                            dup_msg,
+                            order_id=str(existing_order.get("id") or ""),
+                            source=source,
+                        )
+                        return False, existing_order, dup_msg
 
         qty_str, is_fractional = _format_alpaca_qty(qty_f)
         tif = str(time_in_force or cfg.default_time_in_force or "day").strip().lower()
@@ -1056,12 +1113,19 @@ class AlpacaBrokerClient:
         net_pl_vs_init = equity - init_cap
         net_pl_vs_init_pct = (net_pl_vs_init / init_cap * 100.0) if init_cap > 0 else 0.0
 
+        open_status_set = {
+            "new", "accepted", "pending_new", "partially_filled",
+            "accepted_for_bidding", "pending_cancel", "pending_replace",
+        }
+        open_orders = [o for o in orders if str(o.get("status") or "").lower() in open_status_set]
+
         snapshot = {
             "fetched_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "config": self.get_summary(),
             "account": account,
             "positions": positions,
             "orders": orders,
+            "open_orders": open_orders,
             "fills": fills,
             "per_symbol_summary": per_symbol_summary,
             "kpis": {
@@ -1077,6 +1141,7 @@ class AlpacaBrokerClient:
                 "total_day_pl_pct": round(float(account.get("day_pl_pct", 0.0)), 2),
                 "realized_pl_fifo": round(total_realized_fifo, 2),
                 "open_positions_count": len(positions),
+                "open_orders_count": len(open_orders),
                 "buy_orders_count": buy_count,
                 "sell_orders_count": sell_count,
                 "filled_buy_orders_count": filled_buy_count,

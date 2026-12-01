@@ -5570,6 +5570,28 @@ def page_alpaca_broker():
         delta=f"{kpis['total_volume_shares']:,.2f} titres • {kpis['filled_buy_orders_count']}A / {kpis['filled_sell_orders_count']}V",
     )
 
+    open_orders_mirror = snap.get("open_orders", [])
+    if open_orders_mirror:
+        oo_c1, oo_c2 = st.columns([3.2, 1.3])
+        with oo_c1:
+            st.warning(
+                f"⏳ **{len(open_orders_mirror)} ordre(s) en attente (non encore exécutés)** sur Alpaca "
+                "(ex. hors séance US, exécution prévue à **15h30 Paris**). "
+                "La protection anti-doublon bloque tout nouvel ordre sur ces titres."
+            )
+        with oo_c2:
+            if st.button(
+                "🗑️ Annuler les ordres en attente",
+                use_container_width=True,
+                key="alpaca_btn_cancel_open_orders",
+            ):
+                ok_ca, msg_ca = broker.cancel_all_orders(source="MIRROR")
+                if ok_ca:
+                    st.success(f"✅ {msg_ca}")
+                    st.rerun()
+                else:
+                    st.error(f"❌ {msg_ca}")
+
     tab_pos, tab_orders, tab_manual, tab_hist, tab_logs = st.tabs([
         "📊 Positions Ouvertes Alpaca",
         "📜 Achats, Ventes, P/L & Volumes",

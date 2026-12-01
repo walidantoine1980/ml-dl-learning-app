@@ -147,6 +147,9 @@ class _MockAlpacaServer:
             return 200, json.dumps(self.positions)
 
         if method == "GET" and "/v2/orders?" in url:
+            if "status=open" in url:
+                open_set = {"new", "accepted", "pending_new", "partially_filled"}
+                return 200, json.dumps([o for o in self.orders if str(o.get("status", "")).lower() in open_set])
             return 200, json.dumps(self.orders)
 
         if method == "GET" and "/v2/account/activities" in url:
@@ -192,6 +195,9 @@ class _MockAlpacaServer:
             return 404, json.dumps({"message": "order not found"})
 
         if method == "DELETE" and url.endswith("/v2/orders"):
+            for o in self.orders:
+                if str(o.get("status", "")).lower() in ("new", "accepted", "pending_new", "partially_filled"):
+                    o["status"] = "canceled"
             return 207, json.dumps([])
 
         if method == "DELETE" and "/v2/positions/" in url:
@@ -333,6 +339,43 @@ class TestAlpacaBroker(unittest.TestCase):
                 self.assertEqual(loaded_saved.display_currency, "€")
             finally:
                 ab_mod.save_alpaca_config = orig_save
+
+    def test_05_anti_duplicate_open_orders_and_cancel(self):
+        """Vérifie le blocage des ordres en double hors séance (`accepted`/`new`) et l'annulation."""
+        srv = _MockAlpacaServer(cash=100000.0, equity=100000.0)
+        cfg = AlpacaConfig(enabled=True, paper=True, api_key="PK", secret_key="SK")
+        # fill_poll_attempts=0 simule un ordre restant en attente hors séance (status='new')
+        client = AlpacaBrokerClient(
+            config=cfg,
+            http_requester=srv.handle,
+            fill_poll_attempts=0,
+            fill_poll_delay=0.0,
+        )
+
+        ok1, ord1, _ = client.submit_order("KLAC", "buy", 78, source="AUTOPILOT")
+        self.assertTrue(ok1)
+        self.assertEqual(ord1["status"], "new")
+
+        # 2e ordre BUY sur KLAC alors que le 1er est encore en attente -> DOIT ÊTRE BLOQUÉ
+        ok2, dup_ord, dup_msg = client.submit_order("KLAC", "buy", 78, source="AUTOPILOT")
+        self.assertFalse(ok2)
+        self.assertIn("Doublon bloqué", dup_msg)
+        self.assertEqual(dup_ord["id"], ord1["id"])
+
+        ok_oo, oo_info, _ = client.get_open_orders_summary()
+        self.assertTrue(ok_oo)
+        self.assertIn("KLAC", oo_info["pending_buy_symbols"])
+        self.assertEqual(oo_info["pending_buy_count"], 1)
+
+        # Après annulation des ordres ouverts, un nouvel ordre est autorisé
+        ok_c, _ = client.cancel_all_orders(source="MIRROR")
+        self.assertTrue(ok_c)
+        ok_oo2, oo_info2, _ = client.get_open_orders_summary()
+        self.assertTrue(ok_oo2)
+        self.assertEqual(oo_info2["pending_buy_count"], 0)
+
+        ok3, _, _ = client.submit_order("KLAC", "buy", 78, source="AUTOPILOT")
+        self.assertTrue(ok3)
 
 
 if __name__ == "__main__":
