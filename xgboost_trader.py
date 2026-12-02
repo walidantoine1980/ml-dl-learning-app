@@ -4857,6 +4857,17 @@ def page_auto_trading(sidebar_tickers=None, sidebar_csv_files=None):
     ])
 
     with tab_pos:
+        _pending_alpaca_orders = []
+        _alp_pos_broker = None
+        try:
+            _alp_pos_broker = get_global_alpaca_broker()
+            if _alp_pos_broker.is_active():
+                _ok_po, _oo_po, _ = _alp_pos_broker.get_open_orders_summary()
+                if _ok_po and isinstance(_oo_po, dict):
+                    _pending_alpaca_orders = list(_oo_po.get("open_orders") or [])
+        except Exception:
+            _pending_alpaca_orders = []
+
         if live_pos_rows:
             df_live = pd.DataFrame(live_pos_rows)
 
@@ -4935,7 +4946,53 @@ def page_auto_trading(sidebar_tickers=None, sidebar_csv_files=None):
             )
             st.plotly_chart(fig_levels, use_container_width=True)
         else:
-            st.info("Aucune position ouverte actuellement dans le portefeuille.")
+            if _pending_alpaca_orders:
+                st.info(
+                    f"⏳ Aucune position encore exécutée en portefeuille, mais **{len(_pending_alpaca_orders)} ordre(s)** "
+                    "sont actuellement **en attente sur Alpaca** (exécution automatique dès l'ouverture du marché US : 15h30–22h00 heure de Paris)."
+                )
+            else:
+                st.info("Aucune position ouverte actuellement dans le portefeuille.")
+
+        if _pending_alpaca_orders and _alp_pos_broker is not None:
+            st.markdown("---")
+            po_h1, po_h2 = st.columns([3, 1.4])
+            with po_h1:
+                st.markdown(f"#### ⏳ Ordres en attente sur Alpaca ({len(_pending_alpaca_orders)})")
+                st.caption(
+                    "Ordres transmis au broker et en file d'attente (statut accepted / new / pending_new). "
+                    "Aucun doublon ne sera renvoyé tant qu'ils restent ouverts."
+                )
+            with po_h2:
+                if st.button("🗑️ Annuler les ordres en attente", use_container_width=True, key="auto_pos_cancel_open_alpaca"):
+                    _ok_c_po, _msg_c_po = _alp_pos_broker.cancel_all_orders(source="AUTOPILOT_POSITIONS")
+                    if _ok_c_po:
+                        st.success(_msg_c_po)
+                        st.rerun()
+                    else:
+                        st.error(_msg_c_po)
+
+            def _fmt_pending_qty(val):
+                try:
+                    q_f = float(val or 0.0)
+                    return int(q_f) if q_f.is_integer() else round(q_f, 4)
+                except Exception:
+                    return val
+
+            pending_rows = []
+            for _po in _pending_alpaca_orders:
+                pending_rows.append({
+                    "Date": str(_po.get("submitted_at") or _po.get("created_at") or "")[:19].replace("T", " "),
+                    "Sens": "🟢 BUY" if _po.get("side") == "buy" else "🔴 SELL",
+                    "Symbole": str(_po.get("symbol") or ""),
+                    "Quantité": _fmt_pending_qty(_po.get("qty")),
+                    "Exécutée": _fmt_pending_qty(_po.get("filled_qty", 0.0)),
+                    "Type": str(_po.get("type") or "market").upper(),
+                    "Validité": str(_po.get("time_in_force") or "day").upper(),
+                    "Statut": str(_po.get("status") or "").upper(),
+                    "Order ID": str(_po.get("id") or "")[:12],
+                })
+            st.dataframe(pd.DataFrame(pending_rows), use_container_width=True, hide_index=True)
 
         eq_hist = status.get("equity_history", [])
         if len(eq_hist) >= 2:
