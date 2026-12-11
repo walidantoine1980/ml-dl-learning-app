@@ -178,6 +178,8 @@ class _MockAlpacaServer:
                 "qty": payload["qty"],
                 "filled_qty": "0",
                 "filled_avg_price": None,
+                "limit_price": payload.get("limit_price"),
+                "stop_price": payload.get("stop_price"),
                 "created_at": "2026-12-01T17:00:00Z",
             }
             self.orders.insert(0, new_ord)
@@ -187,11 +189,20 @@ class _MockAlpacaServer:
             oid = url.rsplit("/", 1)[-1].split("?")[0]
             for o in self.orders:
                 if o["id"] == oid:
-                    o["status"] = "filled"
-                    o["filled_qty"] = o["qty"]
-                    o["filled_avg_price"] = "150.25"
-                    o["filled_at"] = "2026-12-01T17:00:01Z"
+                    if o.get("type") not in ("stop", "stop_limit"):
+                        o["status"] = "filled"
+                        o["filled_qty"] = o["qty"]
+                        o["filled_avg_price"] = "150.25"
+                        o["filled_at"] = "2026-12-01T17:00:01Z"
                     return 200, json.dumps(o)
+            return 404, json.dumps({"message": "order not found"})
+
+        if method == "DELETE" and "/v2/orders/" in url:
+            oid = url.rsplit("/", 1)[-1].split("?")[0]
+            for o in self.orders:
+                if o["id"] == oid:
+                    o["status"] = "canceled"
+                    return 204, ""
             return 404, json.dumps({"message": "order not found"})
 
         if method == "DELETE" and url.endswith("/v2/orders"):
@@ -376,6 +387,134 @@ class TestAlpacaBroker(unittest.TestCase):
 
         ok3, _, _ = client.submit_order("KLAC", "buy", 78, source="AUTOPILOT")
         self.assertTrue(ok3)
+
+    def test_06_reconcile_before_action_and_rejected_order_handling(self):
+        """Vérifie la réconciliation pré-action (fail-closed, actions verrouillées) et le rejet d'ordres."""
+        srv = _MockAlpacaServer(cash=98000.0, equity=100200.0)
+        cfg = AlpacaConfig(enabled=True, paper=True, api_key="PK", secret_key="SK")
+        client = AlpacaBrokerClient(
+            config=cfg,
+            http_requester=srv.handle,
+            fill_poll_attempts=1,
+            fill_poll_delay=0.0,
+        )
+
+        # 1. Ordre terminal REJECTED -> submit_order et close_position doivent retourner False
+        def _rejected_handler(method, url, headers, payload, timeout):
+            if method == "POST" and url.endswith("/v2/orders"):
+                return 200, json.dumps({
+                    "id": "ord-rej-1",
+                    "symbol": payload["symbol"],
+                    "side": payload["side"],
+                    "type": payload["type"],
+                    "time_in_force": payload["time_in_force"],
+                    "status": "rejected",
+                    "qty": payload["qty"],
+                    "filled_qty": "0",
+                })
+            if method == "DELETE" and "/v2/positions/" in url:
+                return 200, json.dumps({
+                    "id": "ord-close-rej-1",
+                    "symbol": "AAPL",
+                    "side": "sell",
+                    "type": "market",
+                    "time_in_force": "day",
+                    "status": "rejected",
+                    "qty": "10",
+                    "filled_qty": "0",
+                })
+            return srv.handle(method, url, headers, payload, timeout)
+
+        rej_client = AlpacaBrokerClient(
+            config=cfg, http_requester=_rejected_handler, fill_poll_attempts=0, fill_poll_delay=0.0
+        )
+        ok_sub, ord_sub, msg_sub = rej_client.submit_order("AAPL", "sell", 10, source="AUTOPILOT")
+        self.assertFalse(ok_sub)
+        self.assertEqual(ord_sub["status"], "rejected")
+        self.assertIn("REJECTED", msg_sub)
+
+        ok_cls, ord_cls, msg_cls = rej_client.close_position("AAPL", source="AUTOPILOT")
+        self.assertFalse(ok_cls)
+        self.assertEqual(ord_cls["status"], "rejected")
+        self.assertIn("Intervention manuelle", msg_cls)
+
+        # 2. Réconciliation BUY : bloqué si déjà détenu sur Alpaca
+        ok_b1, info_b1, _ = client.reconcile_before_action("AAPL", "buy", requested_qty=5)
+        self.assertFalse(ok_b1)
+        self.assertEqual(info_b1["code"], "ALREADY_HELD")
+
+        # Réconciliation BUY : autorisé sur titre absent et sans ordre ouvert
+        ok_b2, info_b2, _ = client.reconcile_before_action("MSFT", "buy", requested_qty=5)
+        self.assertTrue(ok_b2)
+        self.assertEqual(info_b2["code"], "OK")
+
+        # 3. Réconciliation SELL : bloqué si position déjà fermée sur Alpaca
+        ok_s0, info_s0, _ = client.reconcile_before_action("MSFT", "sell", requested_qty=5)
+        self.assertFalse(ok_s0)
+        self.assertEqual(info_s0["code"], "POSITION_ALREADY_CLOSED")
+
+        # 4. Actions verrouillées (qty_available < qty) -> intervention manuelle requise
+        srv.positions[0]["qty_available"] = "4"
+        ok_s1, info_s1, msg_s1 = client.reconcile_before_action("AAPL", "sell", requested_qty=10, local_qty=10)
+        self.assertFalse(ok_s1)
+        self.assertEqual(info_s1["code"], "SHARES_LOCKED_BY_OPEN_ORDER")
+        self.assertTrue(info_s1["manual_intervention_required"])
+        self.assertIn("Intervention manuelle", msg_s1)
+
+        # 5. Erreur API pendant réconciliation -> fail-closed
+        def _err_handler(method, url, headers, payload, timeout):
+            if method == "GET" and url.endswith("/v2/positions"):
+                return 503, json.dumps({"message": "service unavailable"})
+            return srv.handle(method, url, headers, payload, timeout)
+
+        err_client = AlpacaBrokerClient(config=cfg, http_requester=_err_handler, fill_poll_delay=0.0)
+        ok_err, info_err, _ = err_client.reconcile_before_action("AAPL", "sell", requested_qty=10)
+        self.assertFalse(ok_err)
+        self.assertEqual(info_err["code"], "RECONCILE_API_ERROR")
+        self.assertTrue(info_err["reconciliation_failed"])
+        self.assertTrue(info_err["manual_intervention_required"])
+
+    def test_07_broker_stop_loss_sync_and_cancel_before_exit(self):
+        """Vérifie le Stop-Loss natif GTC Alpaca, son idempotence, sa mise à jour et son annulation avant sortie."""
+        srv = _MockAlpacaServer(cash=98000.0, equity=100200.0)
+        cfg = AlpacaConfig(enabled=True, paper=True, api_key="PK", secret_key="SK")
+        client = AlpacaBrokerClient(
+            config=cfg, http_requester=srv.handle, fill_poll_attempts=1, fill_poll_delay=0.0
+        )
+
+        # 1. Placement initial d'un stop GTC sur AAPL (10 @ 190.0)
+        ok1, st_id1, _ = client.sync_broker_stop_loss("AAPL", 10, 190.0, source="AUTOPILOT")
+        self.assertTrue(ok1)
+        self.assertTrue(bool(st_id1))
+
+        # Idempotence : même prix -> ne recrée pas d'ordre
+        orders_before = len(srv.orders)
+        ok_idem, st_id_idem, _ = client.sync_broker_stop_loss("AAPL", 10, 190.0, source="AUTOPILOT")
+        self.assertTrue(ok_idem)
+        self.assertEqual(st_id_idem, st_id1)
+        self.assertEqual(len(srv.orders), orders_before)
+
+        # 2. Montée du SL à 200.0 -> annule l'ancien stop et en place un nouveau
+        ok2, st_id2, _ = client.sync_broker_stop_loss("AAPL", 10, 200.0, source="AUTOPILOT")
+        self.assertTrue(ok2)
+        self.assertNotEqual(st_id2, st_id1)
+
+        # 3. get_open_orders_summary distingue les stops protecteurs des ventes actives
+        ok_oo, oo_info, _ = client.get_open_orders_summary()
+        self.assertTrue(ok_oo)
+        self.assertNotIn("AAPL", oo_info["pending_sell_symbols"])
+        self.assertIn("AAPL", oo_info["protective_stop_symbols"])
+
+        # 4. Actions verrouillées uniquement par notre stop protecteur -> autorise sortie après annulation stop
+        srv.positions[0]["qty_available"] = "0"
+        ok_rec, rec_info, _ = client.reconcile_before_action("AAPL", "sell", requested_qty=10, local_qty=10)
+        self.assertTrue(ok_rec)
+        self.assertEqual(rec_info["code"], "OK_CANCEL_PROTECTIVE_STOPS")
+        self.assertTrue(rec_info["needs_cancel_stops_first"])
+
+        ok_can, n_can, _ = client.cancel_protective_stops("AAPL", source="AUTOPILOT")
+        self.assertTrue(ok_can)
+        self.assertEqual(n_can, 1)
 
 
 if __name__ == "__main__":

@@ -4487,6 +4487,73 @@ def page_auto_trading(sidebar_tickers=None, sidebar_csv_files=None):
             help="Ex: 0.50 divise par 2 la taille des achats en marché nerveux (15% -> 7.5%).",
         )
 
+        st.markdown("**🛡️ Bouclier Earnings & Plafond d'Exposition par Secteur**")
+        es1, es2, es3, es4, es5 = st.columns(5)
+        use_earnings_shield = es1.checkbox(
+            "Bouclier Earnings",
+            value=bool(saved_cfg.use_earnings_shield),
+            key="auto_cfg_earnings_shield",
+            help="Bloque les nouveaux achats avant résultats trimestriels et sécurise le SL au Breakeven.",
+        )
+        earnings_blackout_days = es2.number_input(
+            "Fenêtre Earnings (j)", min_value=1, max_value=14,
+            value=int(saved_cfg.earnings_blackout_days), step=1, key="auto_cfg_earnings_days",
+        )
+        use_sector_cap = es3.checkbox(
+            "Plafond Secteur",
+            value=bool(saved_cfg.use_sector_cap),
+            key="auto_cfg_sector_cap",
+            help="Limite la concentration sur un même secteur (ex: Semi-conducteurs, Tech).",
+        )
+        max_positions_per_sector = es4.number_input(
+            "Max pos. / secteur", min_value=1, max_value=10,
+            value=int(saved_cfg.max_positions_per_sector), step=1, key="auto_cfg_max_sec_pos",
+        )
+        max_sector_exposure_pct = es5.slider(
+            "Expo max / secteur (%)", min_value=10.0, max_value=100.0,
+            value=float(saved_cfg.max_sector_exposure_pct), step=5.0, key="auto_cfg_max_sec_pct",
+        )
+
+        st.markdown("**⚡ Exécution Live (Marché Ouvert, Limite Protégée, Stop Broker & Time-Stop)**")
+        ex1, ex2, ex3, ex4 = st.columns(4)
+        require_market_open_for_buys = ex1.checkbox(
+            "Marché US ouvert",
+            value=bool(saved_cfg.require_market_open_for_buys),
+            key="auto_cfg_mkt_open",
+            help="Vérifie /v2/clock Alpaca avant d'acheter (évite les achats hors séance).",
+        )
+        pre_close_window_min = ex2.number_input(
+            "Fenêtre pré-clôture (min, 0=tout)", min_value=0, max_value=180,
+            value=int(saved_cfg.pre_close_window_min), step=5, key="auto_cfg_preclose_min",
+        )
+        use_limit_buy_protection = ex3.checkbox(
+            "Achat Limite Protégé",
+            value=bool(saved_cfg.use_limit_buy_protection),
+            key="auto_cfg_limit_buy",
+            help="Envoie un ordre Limit plafonné au lieu d'un ordre Market sur les achats Alpaca.",
+        )
+        limit_buy_slippage_pct = ex4.number_input(
+            "Slippage Limit Max (%)", min_value=0.1, max_value=3.0,
+            value=float(saved_cfg.limit_buy_slippage_pct), step=0.1, key="auto_cfg_limit_slip",
+        )
+        ex5, ex6, ex7 = st.columns(3)
+        use_broker_stop_loss = ex5.checkbox(
+            "Stop-Loss Natif Alpaca",
+            value=bool(saved_cfg.use_broker_stop_loss),
+            key="auto_cfg_broker_sl",
+            help="Place et met à jour un vrai ordre Stop GTC côté Alpaca (protège même si le bot est arrêté).",
+        )
+        use_time_stop = ex6.checkbox(
+            "Time-Stop anti-stagnation",
+            value=bool(saved_cfg.use_time_stop),
+            key="auto_cfg_time_stop",
+            help="Clôture automatiquement une position stagnante pour recycler le cash.",
+        )
+        time_stop_max_days = ex7.number_input(
+            "Time-Stop Max (jours)", min_value=3, max_value=90,
+            value=int(saved_cfg.time_stop_max_days), step=1, key="auto_cfg_time_stop_days",
+        )
+
     current_cfg = AutoTraderConfig(
         tickers=universe_symbols,
         csv_sources=all_csv_sources,
@@ -4516,6 +4583,19 @@ def page_auto_trading(sidebar_tickers=None, sidebar_csv_files=None):
         min_wfa_sharpe=float(min_wfa_sharpe),
         use_adaptive_regime_sizing=bool(use_adaptive_regime_sizing),
         defensive_size_multiplier=float(defensive_size_multiplier),
+        use_earnings_shield=bool(use_earnings_shield),
+        earnings_blackout_days=int(earnings_blackout_days),
+        earnings_breakeven_protect=bool(use_earnings_shield),
+        use_sector_cap=bool(use_sector_cap),
+        max_positions_per_sector=int(max_positions_per_sector),
+        max_sector_exposure_pct=float(max_sector_exposure_pct),
+        require_market_open_for_buys=bool(require_market_open_for_buys),
+        pre_close_window_min=int(pre_close_window_min),
+        use_limit_buy_protection=bool(use_limit_buy_protection),
+        limit_buy_slippage_pct=float(limit_buy_slippage_pct),
+        use_broker_stop_loss=bool(use_broker_stop_loss),
+        use_time_stop=bool(use_time_stop),
+        time_stop_max_days=int(time_stop_max_days),
         max_drawdown_pct=float(max_drawdown_pct),
         cooldown_sec=int(cooldown_sec),
         dry_run=bool(dry_run),
@@ -4734,6 +4814,22 @@ def page_auto_trading(sidebar_tickers=None, sidebar_csv_files=None):
 
     if status.get("drawdown_halted"):
         st.error(f"🚨 Coupe-circuit Drawdown actif ({status['drawdown_pct']:.2f}%) : nouveaux achats suspendus.")
+    if status.get("manual_intervention_required") or not status.get("reconciliation_ok", True):
+        manual_alerts = status.get("manual_intervention_alerts") or []
+        alert_lines = [
+            f"• **{a.get('symbol') or 'COMPTE'}** ({a.get('action', 'ALERTE')}) : {a.get('details', a.get('title', ''))}"
+            for a in manual_alerts[:5]
+        ]
+        if not alert_lines and status.get("reconciliation_error"):
+            alert_lines.append(f"• {status['reconciliation_error']}")
+        col_man_msg, col_man_btn = st.columns([4, 1.3])
+        col_man_msg.error(
+            "🛑 **Réconciliation Alpaca / Intervention manuelle potentiellement requise** "
+            "(nouveaux achats suspendus par sécurité) :\n" + "\n".join(alert_lines)
+        )
+        if col_man_btn.button("✅ Acquitter (vérifié sur Alpaca)", key="btn_ack_manual_alpaca"):
+            engine.clear_manual_intervention()
+            st.rerun()
     if status.get("market_regime"):
         st.caption(
             f"🏛️ **Régime de Marché (SPY/VIX)** : `{status['market_regime']}` • "

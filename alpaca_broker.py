@@ -53,6 +53,13 @@ NON_US_EXCHANGE_SUFFIXES = (
     ".SZ",
 )
 
+ALPACA_TERMINAL_FAILURE_STATUSES = (
+    "rejected",
+    "canceled",
+    "expired",
+    "suspended",
+)
+
 
 def _get_persistent_alpaca_dirs() -> List[str]:
     """Retourne les dossiers persistants (XGBOOST_PORTFOLIO_DIR, ~/.xgboost_trader, ./data)."""
@@ -397,6 +404,7 @@ def _normalize_position_dict(raw: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "symbol": str(raw.get("symbol") or "").upper(),
         "qty": qty,
+        "qty_available": _safe_float(raw.get("qty_available"), qty),
         "side": str(raw.get("side") or "long").lower(),
         "avg_entry_price": avg_entry,
         "current_price": cur_px,
@@ -639,13 +647,23 @@ class AlpacaBrokerClient:
         pending_buys = {
             o["symbol"] for o in orders if o.get("side") == "buy" and o.get("symbol")
         }
+        protective_stop_orders = [
+            o for o in orders
+            if o.get("side") == "sell" and o.get("type") in ("stop", "stop_limit")
+        ]
         pending_sells = {
-            o["symbol"] for o in orders if o.get("side") == "sell" and o.get("symbol")
+            o["symbol"]
+            for o in orders
+            if o.get("side") == "sell"
+            and o.get("symbol")
+            and o.get("type") not in ("stop", "stop_limit")
         }
         return True, {
             "open_orders": orders,
             "pending_buy_symbols": pending_buys,
             "pending_sell_symbols": pending_sells,
+            "protective_stop_orders": protective_stop_orders,
+            "protective_stop_symbols": {o["symbol"] for o in protective_stop_orders if o.get("symbol")},
             "pending_buy_count": len(pending_buys),
             "pending_sell_count": len(pending_sells),
         }, f"{len(orders)} ordre(s) ouvert(s) récupéré(s)."
@@ -717,6 +735,271 @@ class AlpacaBrokerClient:
     # -------------------------------------------------------------------------
     # Exécution d'ordres (BUY / SELL / Fermeture / Kill-Switch)
     # -------------------------------------------------------------------------
+    def cancel_order(self, order_id: str, source: str = "SYSTEM") -> Tuple[bool, str]:
+        """Annule un ordre ouvert spécifique sur Alpaca via `DELETE /v2/orders/{id}`."""
+        oid = str(order_id or "").strip()
+        if not oid:
+            return False, "ID d'ordre vide."
+        ok, _, msg = self._request_json("DELETE", f"/v2/orders/{urllib.parse.quote(oid, safe='')}")
+        detail = f"Ordre Alpaca {oid} annulé." if ok else msg
+        self._record_log("CANCEL_ORDER", "", ok, detail, order_id=oid, source=source)
+        return ok, detail
+
+    def reconcile_before_action(
+        self,
+        symbol: str,
+        action: str,
+        requested_qty: float = 0.0,
+        local_qty: float = 0.0,
+    ) -> Tuple[bool, Dict[str, Any], str]:
+        """
+        Réconcilie en temps réel la position et les ordres ouverts côté Alpaca
+        avant toute nouvelle action (`buy`, `sell`, `partial_sell`).
+        Mode fail-closed : en cas d'erreur API Alpaca, bloque l'action et signale
+        qu'une vérification / intervention manuelle peut être nécessaire.
+        """
+        alp_sym = normalize_symbol_for_alpaca(symbol)
+        supported, err_sym = is_likely_alpaca_supported(alp_sym)
+        if not supported:
+            info = {
+                "allow": False,
+                "code": "UNSUPPORTED_SYMBOL",
+                "symbol": alp_sym or str(symbol),
+                "reconciliation_failed": False,
+                "manual_intervention_required": False,
+                "real_qty": 0.0,
+                "qty_available": 0.0,
+                "effective_qty": 0.0,
+                "open_orders": [],
+                "blocking_orders": [],
+                "discrepancies": [err_sym],
+            }
+            return False, info, err_sym
+
+        ok_pos, positions, err_pos = self.get_positions()
+        if not ok_pos:
+            err_msg = f"Réconciliation Alpaca impossible avant {action} {alp_sym} (positions): {err_pos}"
+            self._record_log("RECONCILE_FAILED", alp_sym, False, err_msg, source="AUTOPILOT")
+            return False, {
+                "allow": False,
+                "code": "RECONCILE_API_ERROR",
+                "symbol": alp_sym,
+                "reconciliation_failed": True,
+                "manual_intervention_required": True,
+                "real_qty": 0.0,
+                "qty_available": 0.0,
+                "effective_qty": 0.0,
+                "open_orders": [],
+                "blocking_orders": [],
+                "discrepancies": [err_pos],
+            }, err_msg
+
+        ok_ord, open_orders, err_ord = self.get_orders(status="open", limit=200)
+        if not ok_ord:
+            err_msg = f"Réconciliation Alpaca impossible avant {action} {alp_sym} (ordres ouverts): {err_ord}"
+            self._record_log("RECONCILE_FAILED", alp_sym, False, err_msg, source="AUTOPILOT")
+            return False, {
+                "allow": False,
+                "code": "RECONCILE_API_ERROR",
+                "symbol": alp_sym,
+                "reconciliation_failed": True,
+                "manual_intervention_required": True,
+                "real_qty": 0.0,
+                "qty_available": 0.0,
+                "effective_qty": 0.0,
+                "open_orders": [],
+                "blocking_orders": [],
+                "discrepancies": [err_ord],
+            }, err_msg
+
+        real_pos = next((p for p in positions if p.get("symbol") == alp_sym), None)
+        real_qty = _safe_float(real_pos.get("qty"), 0.0) if real_pos else 0.0
+        qty_available = _safe_float(real_pos.get("qty_available"), real_qty) if real_pos else 0.0
+        sym_open_orders = [o for o in open_orders if o.get("symbol") == alp_sym]
+        open_buys = [o for o in sym_open_orders if o.get("side") == "buy"]
+        open_sells = [o for o in sym_open_orders if o.get("side") == "sell"]
+        protective_stops = [o for o in open_sells if o.get("type") in ("stop", "stop_limit")]
+        active_sells = [o for o in open_sells if o.get("type") not in ("stop", "stop_limit")]
+
+        discrepancies: List[str] = []
+        if local_qty > 0 and abs(real_qty - float(local_qty)) > 1e-4:
+            discrepancies.append(f"Écart quantité locale ({local_qty:g}) vs Alpaca ({real_qty:g})")
+        if real_qty > 0 and (real_qty - qty_available) > 1e-6:
+            discrepancies.append(f"Quantité bloquée par ordre(s) ouvert(s) : {real_qty - qty_available:g}/{real_qty:g}")
+
+        act = str(action or "").strip().lower()
+        info: Dict[str, Any] = {
+            "allow": True,
+            "code": "OK",
+            "symbol": alp_sym,
+            "reconciliation_failed": False,
+            "manual_intervention_required": False,
+            "real_qty": real_qty,
+            "qty_available": qty_available,
+            "effective_qty": float(requested_qty or 0.0),
+            "open_orders": sym_open_orders,
+            "protective_stop_orders": protective_stops,
+            "needs_cancel_stops_first": False,
+            "blocking_orders": [],
+            "discrepancies": discrepancies,
+        }
+
+        if act == "buy":
+            if real_qty > 0:
+                msg = f"Achat {alp_sym} bloqué par réconciliation : position déjà ouverte côté Alpaca ({real_qty:g} actions)."
+                info.update({"allow": False, "code": "ALREADY_HELD", "effective_qty": 0.0})
+                self._record_log("RECONCILE_BLOCKED", alp_sym, False, msg, source="AUTOPILOT")
+                return False, info, msg
+            if open_buys:
+                oid = str(open_buys[0].get("id") or "")
+                msg = f"Achat {alp_sym} bloqué par réconciliation : ordre BUY déjà ouvert (ID: {oid})."
+                info.update({"allow": False, "code": "DUPLICATE_OPEN_ORDER", "effective_qty": 0.0, "blocking_orders": open_buys})
+                self._record_log("RECONCILE_BLOCKED", alp_sym, False, msg, order_id=oid, source="AUTOPILOT")
+                return False, info, msg
+            if open_sells:
+                oid = str(open_sells[0].get("id") or "")
+                msg = f"Achat {alp_sym} bloqué : ordre SELL ouvert en conflit côté Alpaca (ID: {oid}). Intervention manuelle requise."
+                info.update({
+                    "allow": False,
+                    "code": "CONFLICTING_OPEN_ORDER",
+                    "manual_intervention_required": True,
+                    "effective_qty": 0.0,
+                    "blocking_orders": open_sells,
+                })
+                self._record_log("RECONCILE_BLOCKED", alp_sym, False, msg, order_id=oid, source="AUTOPILOT")
+                return False, info, msg
+            return True, info, f"Réconciliation BUY {alp_sym} OK."
+
+        if act in ("sell", "partial_sell"):
+            if real_qty <= 0:
+                msg = f"Vente {alp_sym} ignorée après réconciliation : aucune position ouverte sur Alpaca."
+                info.update({"allow": False, "code": "POSITION_ALREADY_CLOSED", "effective_qty": 0.0})
+                self._record_log("RECONCILE_BLOCKED", alp_sym, False, msg, source="AUTOPILOT")
+                return False, info, msg
+            if active_sells:
+                oid = str(active_sells[0].get("id") or "")
+                msg = f"Vente {alp_sym} bloquée par réconciliation : ordre SELL déjà ouvert (ID: {oid}). Doublon évité."
+                info.update({"allow": False, "code": "DUPLICATE_OPEN_ORDER", "effective_qty": 0.0, "blocking_orders": active_sells})
+                self._record_log("RECONCILE_BLOCKED", alp_sym, False, msg, order_id=oid, source="AUTOPILOT")
+                return False, info, msg
+            target_qty = real_qty if (act == "sell" or float(requested_qty or 0.0) <= 0) else min(float(requested_qty), real_qty)
+            info["effective_qty"] = target_qty
+            stop_locked_qty = sum(_safe_float(o.get("qty"), 0.0) for o in protective_stops)
+            if (qty_available + 1e-6 < target_qty) or open_buys:
+                if protective_stops and not open_buys and (qty_available + stop_locked_qty + 1e-6 >= target_qty):
+                    info.update({
+                        "allow": True,
+                        "code": "OK_CANCEL_PROTECTIVE_STOPS",
+                        "needs_cancel_stops_first": True,
+                    })
+                    return True, info, (
+                        f"Réconciliation {act.upper()} {alp_sym} OK : "
+                        f"{len(protective_stops)} stop(s) protecteur(s) à annuler avant sortie."
+                    )
+                msg = (
+                    f"Sortie {alp_sym} bloquée : actions verrouillées par des ordres ouverts côté Alpaca "
+                    f"(dispo {qty_available:g} / requis {target_qty:g}). Intervention manuelle requise."
+                )
+                info.update({
+                    "allow": False,
+                    "code": "SHARES_LOCKED_BY_OPEN_ORDER",
+                    "manual_intervention_required": True,
+                    "blocking_orders": sym_open_orders,
+                })
+                self._record_log("RECONCILE_BLOCKED", alp_sym, False, msg, source="AUTOPILOT")
+                return False, info, msg
+            if protective_stops and act == "sell":
+                info["needs_cancel_stops_first"] = True
+            return True, info, f"Réconciliation {act.upper()} {alp_sym} OK ({target_qty:g} actions disponibles)."
+
+        return False, {**info, "allow": False, "code": "INVALID_ACTION"}, f"Action de réconciliation invalide : {action}"
+
+    def cancel_protective_stops(self, symbol: str, source: str = "AUTOPILOT") -> Tuple[bool, int, str]:
+        """Annule tous les ordres Stop-Loss protecteurs ouverts côté Alpaca pour `symbol`."""
+        alp_sym = normalize_symbol_for_alpaca(symbol)
+        ok_ord, open_orders, err_ord = self.get_orders(status="open", limit=200)
+        if not ok_ord:
+            return False, 0, f"Lecture ordres ouverts impossible avant annulation stop {alp_sym}: {err_ord}"
+        stops = [
+            o for o in open_orders
+            if o.get("symbol") == alp_sym
+            and o.get("side") == "sell"
+            and o.get("type") in ("stop", "stop_limit")
+        ]
+        if not stops:
+            return True, 0, f"Aucun stop protecteur ouvert pour {alp_sym}."
+        cancelled = 0
+        for st_ord in stops:
+            oid = str(st_ord.get("id") or "")
+            if not oid:
+                continue
+            ok_c, msg_c = self.cancel_order(oid, source=source)
+            if not ok_c:
+                return False, cancelled, f"Échec annulation stop protecteur {alp_sym} ({oid}): {msg_c}"
+            cancelled += 1
+        return True, cancelled, f"{cancelled} stop(s) protecteur(s) annulé(s) pour {alp_sym}."
+
+    def sync_broker_stop_loss(
+        self,
+        symbol: str,
+        qty: float,
+        stop_price: float,
+        source: str = "AUTOPILOT",
+    ) -> Tuple[bool, str, str]:
+        """
+        Place ou met à jour de manière idempotente un ordre Stop-Loss GTC natif côté Alpaca.
+        Retourne (ok, order_id, message).
+        """
+        cfg = self.get_config().resolve_with_env()
+        if not cfg.is_active():
+            return False, "", "Alpaca n'est pas activé ou les clés API sont manquantes."
+        alp_sym = normalize_symbol_for_alpaca(symbol)
+        supported, err_sym = is_likely_alpaca_supported(alp_sym)
+        if not supported:
+            return False, "", err_sym
+        stop_qty = int(float(qty or 0.0))
+        sp = round(float(stop_price or 0.0), 2)
+        if stop_qty < 1 or sp <= 0:
+            return False, "", f"Paramètres stop invalides pour {alp_sym} (qty={qty}, stop={stop_price})."
+
+        ok_ord, open_orders, err_ord = self.get_orders(status="open", limit=200)
+        if not ok_ord:
+            return False, "", f"Impossible de vérifier les stops existants pour {alp_sym}: {err_ord}"
+
+        existing_stops = [
+            o for o in open_orders
+            if o.get("symbol") == alp_sym
+            and o.get("side") == "sell"
+            and o.get("type") in ("stop", "stop_limit")
+        ]
+        if len(existing_stops) == 1:
+            cur_st = existing_stops[0]
+            cur_qty = int(_safe_float(cur_st.get("qty"), 0.0))
+            cur_sp = _safe_float(cur_st.get("stop_price"), 0.0)
+            if cur_qty == stop_qty and abs(cur_sp - sp) < 0.02:
+                return True, str(cur_st.get("id") or ""), "Stop-Loss broker déjà synchronisé."
+
+        for cur_st in existing_stops:
+            oid = str(cur_st.get("id") or "")
+            if oid:
+                ok_c, msg_c = self.cancel_order(oid, source=source)
+                if not ok_c:
+                    return False, "", f"Échec annulation ancien stop {alp_sym} ({oid}): {msg_c}"
+
+        ok_sub, order, msg_sub = self.submit_order(
+            alp_sym,
+            "sell",
+            stop_qty,
+            order_type="stop",
+            time_in_force="gtc",
+            stop_price=sp,
+            source=source,
+            prevent_duplicate_open=False,
+        )
+        if not ok_sub:
+            return False, "", msg_sub
+        return True, str(order.get("id") or ""), msg_sub
+
     def _poll_order_fill(self, order_dict: Dict[str, Any]) -> Dict[str, Any]:
         oid = order_dict.get("id")
         if not oid:
@@ -814,6 +1097,22 @@ class AlpacaBrokerClient:
             self._orders_count += 1
             self._last_order_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
+        ord_status = str(order.get("status") or "").lower()
+        if ord_status in ALPACA_TERMINAL_FAILURE_STATUSES:
+            err_detail = (
+                f"[ALPACA {'PAPER' if cfg.paper else 'LIVE'}] Ordre {side_low.upper()} {qty_str} {alp_sym} "
+                f"{ord_status.upper()} par Alpaca (ID: {order.get('id')}). Intervention manuelle potentiellement requise."
+            )
+            self._record_log(
+                f"ORDER_{side_low.upper()}_FAILED",
+                alp_sym,
+                False,
+                err_detail,
+                order_id=order.get("id", ""),
+                source=source,
+            )
+            return False, order, err_detail
+
         fill_info = (
             f" @ {order['filled_avg_price']:.2f} $"
             if order.get("filled_avg_price", 0.0) > 0
@@ -862,6 +1161,22 @@ class AlpacaBrokerClient:
         with self._lock:
             self._orders_count += 1
             self._last_order_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+        ord_status = str(order.get("status") or "").lower()
+        if ord_status in ALPACA_TERMINAL_FAILURE_STATUSES:
+            err_detail = (
+                f"[ALPACA] Clôture {alp_sym} {ord_status.upper()} par Alpaca "
+                f"(ID: {order.get('id') or 'N/A'}). Intervention manuelle requise."
+            )
+            self._record_log(
+                "CLOSE_POSITION_FAILED",
+                alp_sym,
+                False,
+                err_detail,
+                order_id=str(order.get("id") or ""),
+                source=source,
+            )
+            return False, order, err_detail
 
         fill_info = (
             f" @ {order['filled_avg_price']:.2f} $"
@@ -1198,6 +1513,8 @@ class AlpacaBrokerClient:
                     ap.get("current_price", avg_px),
                 ),
                 "partial_tp_taken": bool(prev.get("partial_tp_taken", False)),
+                "opened_at": prev.get("opened_at"),
+                "broker_stop_order_id": prev.get("broker_stop_order_id"),
                 "broker": "ALPACA",
             }
 

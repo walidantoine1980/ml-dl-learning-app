@@ -196,6 +196,81 @@ def load_tickers_from_csv_files(
     }
 
 
+# Référentiel sectoriel intégré pour le plafonnement d'exposition sans appel réseau requis
+_BUILTIN_SECTOR_MAP: Dict[str, str] = {
+    # Semiconductors
+    **{t: "Semiconductors" for t in (
+        "NVDA", "AMD", "AVGO", "INTC", "QCOM", "TXN", "MU", "AMAT", "LRCX",
+        "KLAC", "ASML", "TSM", "MRVL", "ARM", "SMCI", "ON",
+    )},
+    # Technology / Software / Cloud / Cyber
+    **{t: "Technology" for t in (
+        "AAPL", "MSFT", "ORCL", "CRM", "ADBE", "PLTR", "SNOW", "CRWD", "PANW",
+        "FTNT", "ZS", "NET", "DDOG", "NOW", "INTU", "IBM", "CSCO", "MDB",
+        "SHOP", "PATH", "U",
+    )},
+    # Communication Services
+    **{t: "Communication Services" for t in (
+        "GOOGL", "GOOG", "META", "NFLX", "DIS", "SPOT", "TMUS", "VZ", "T",
+        "RBLX", "ROKU",
+    )},
+    # Consumer Cyclical
+    **{t: "Consumer Cyclical" for t in (
+        "AMZN", "TSLA", "HD", "MCD", "NKE", "SBUX", "LOW", "BKNG", "ABNB",
+        "UBER", "TJX", "LULU", "GM", "F", "MELI",
+    )},
+    # Consumer Defensive
+    **{t: "Consumer Defensive" for t in (
+        "WMT", "COST", "PG", "KO", "PEP", "PM", "MO", "CL", "MDLZ", "TGT", "KMB",
+    )},
+    # Financial Services
+    **{t: "Financial Services" for t in (
+        "JPM", "BAC", "WFC", "GS", "MS", "C", "BLK", "V", "MA", "AXP", "PYPL",
+        "SQ", "SCHW", "SPGI", "MCO", "BRK-B", "BRK.B", "CB", "PGR", "SOFI", "HOOD",
+    )},
+    # Healthcare
+    **{t: "Healthcare" for t in (
+        "LLY", "UNH", "JNJ", "ABBV", "MRK", "PFE", "TMO", "ABT", "DHR", "AMGN",
+        "GILD", "VRTX", "REGN", "ISRG", "BMY", "CVS", "MRNA", "CRSP", "EXAS",
+    )},
+    # Energy
+    **{t: "Energy" for t in (
+        "XOM", "CVX", "COP", "SLB", "EOG", "MPC", "PSX", "VLO", "OXY", "HAL", "BKR",
+    )},
+    # Industrials
+    **{t: "Industrials" for t in (
+        "CAT", "DE", "UNP", "UPS", "FDX", "HON", "GE", "ETN", "ITW", "MMM",
+        "EMR", "WM", "URI",
+    )},
+    # Aerospace & Defense
+    **{t: "Aerospace & Defense" for t in (
+        "LMT", "RTX", "NOC", "GD", "BA", "LHX", "TDG", "HWM", "AXON", "RKLB",
+    )},
+    # Materials / Metals / Batteries
+    **{t: "Basic Materials" for t in (
+        "LIN", "APD", "FCX", "NEM", "ALB", "SCCO", "RIO", "BHP", "VALE", "NUE",
+        "SHW", "MP",
+    )},
+    # Utilities
+    **{t: "Utilities" for t in (
+        "NEE", "SO", "DUK", "CEG", "VST", "AEP", "SRE", "D", "EXC",
+    )},
+    # Real Estate
+    **{t: "Real Estate" for t in (
+        "PLD", "AMT", "EQIX", "O", "SPG", "PSA", "DLR", "WELL", "VICI",
+    )},
+    # Crypto / Blockchain
+    **{t: "Crypto / Blockchain" for t in (
+        "COIN", "MSTR", "MARA", "RIOT", "CLSK", "HUT", "IREN", "CORZ", "CIFR", "BITF",
+    )},
+    # ETF / Index
+    **{t: "ETF / Index" for t in (
+        "SPY", "QQQ", "IWM", "DIA", "VTI", "VOO", "GLD", "SLV", "TLT", "HYG",
+        "XLK", "XLF", "XLE", "XLV", "SMH", "ARKK", "IBIT", "EFA", "EEM",
+    )},
+}
+
+
 # =============================================================================
 # 2. CONFIGURATION DU MODE AUTOMATIQUE (PARAMÈTRES EXPERT)
 # =============================================================================
@@ -237,6 +312,22 @@ class AutoTraderConfig:
     # Point 2 : Sizing adaptatif au régime de marché (SPY & VIX)
     use_adaptive_regime_sizing: bool = True
     defensive_size_multiplier: float = 0.50
+    # Bouclier Earnings (résultats trimestriels) & Plafond d'exposition par secteur
+    use_earnings_shield: bool = True
+    earnings_blackout_days: int = 3
+    earnings_breakeven_protect: bool = True
+    use_sector_cap: bool = True
+    max_positions_per_sector: int = 2
+    max_sector_exposure_pct: float = 30.0
+    # Exécution Live (#4 Marché ouvert / Pré-clôture / Limite, #5 Stop Broker, #2 Time-Stop)
+    require_market_open_for_buys: bool = True
+    pre_close_window_min: int = 0
+    use_limit_buy_protection: bool = True
+    limit_buy_slippage_pct: float = 0.5
+    use_broker_stop_loss: bool = True
+    use_time_stop: bool = True
+    time_stop_max_days: int = 15
+    time_stop_stagnation_band_pct: float = 2.0
     max_drawdown_pct: float = 12.0
     cooldown_sec: int = 21600
     # Mode simulation (Dry-Run) vs Paper Trading réel (portfolio.json)
@@ -328,6 +419,8 @@ class AutoTraderEngine:
         state_file: str = AUTO_TRADER_STATE_FILE,
         notifier: Optional[NotificationDispatcher] = None,
         broker: Optional[AlpacaBrokerClient] = None,
+        earnings_fetcher: Optional[Callable[[str], Optional[int]]] = None,
+        sector_fetcher: Optional[Callable[[str], Optional[str]]] = None,
     ) -> None:
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -337,6 +430,19 @@ class AutoTraderEngine:
         self._data_fetcher = data_fetcher or self._default_fetch_ohlcv
         self._macro_fetcher = macro_fetcher or self._default_fetch_macro
         self._price_fetcher = price_fetcher or self._default_fetch_price
+        self._earnings_fetcher = (
+            earnings_fetcher
+            if earnings_fetcher is not None
+            else (self._default_fetch_earnings_days if data_fetcher is None else None)
+        )
+        self._sector_fetcher = (
+            sector_fetcher
+            if sector_fetcher is not None
+            else (self._default_fetch_sector if data_fetcher is None else None)
+        )
+        self._earnings_cache: Dict[str, Tuple[float, Optional[int]]] = {}
+        self._sector_cache: Dict[str, Tuple[float, str]] = {}
+        self._sector_exposure: Dict[str, Dict[str, Any]] = {}
         self._state_file = state_file
         self._notifier: NotificationDispatcher = notifier or NotificationDispatcher(load_notification_config())
         self._custom_broker: bool = broker is not None
@@ -363,6 +469,10 @@ class AutoTraderEngine:
         self._current_equity: float = 0.0
         self._drawdown_pct: float = 0.0
         self._drawdown_halted: bool = False
+        self._reconciliation_ok: bool = True
+        self._reconciliation_error: Optional[str] = None
+        self._last_reconciliation_at: Optional[str] = None
+        self._manual_intervention_alerts: Dict[str, Dict[str, Any]] = {}
         self._last_vix: Optional[float] = None
         self._market_regime: str = "HAUSSIER CALME (100%)"
         self._effective_position_pct: float = 15.0
@@ -414,6 +524,100 @@ class AutoTraderEngine:
         except Exception:
             return None
         return None
+
+    @staticmethod
+    def _default_fetch_earnings_days(symbol: str) -> Optional[int]:
+        """Retourne le nombre de jours avant la prochaine publication de résultats (ou None)."""
+        import yfinance as yf
+
+        try:
+            tk = yf.Ticker(symbol)
+            today = datetime.now().date()
+            candidates: List[int] = []
+
+            cal = getattr(tk, "calendar", None)
+            if isinstance(cal, dict):
+                ed_raw = cal.get("Earnings Date")
+                ed_list = ed_raw if isinstance(ed_raw, (list, tuple)) else ([ed_raw] if ed_raw is not None else [])
+                for item in ed_list:
+                    try:
+                        dt = item.date() if hasattr(item, "date") else datetime.fromisoformat(str(item)[:10]).date()
+                        delta = (dt - today).days
+                        if delta >= 0:
+                            candidates.append(delta)
+                    except Exception:
+                        continue
+
+            if not candidates and hasattr(tk, "get_earnings_dates"):
+                ed_df = tk.get_earnings_dates(limit=4)
+                if ed_df is not None and not ed_df.empty:
+                    for idx_dt in ed_df.index:
+                        try:
+                            dt = idx_dt.date() if hasattr(idx_dt, "date") else datetime.fromisoformat(str(idx_dt)[:10]).date()
+                            delta = (dt - today).days
+                            if delta >= 0:
+                                candidates.append(delta)
+                        except Exception:
+                            continue
+
+            return min(candidates) if candidates else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _default_fetch_sector(symbol: str) -> Optional[str]:
+        """Retourne le secteur du titre (référentiel intégré prioritaire puis repli yfinance)."""
+        sym_up = str(symbol or "").strip().upper()
+        norm_sym = normalize_symbol_for_alpaca(sym_up)
+        for key in (sym_up, norm_sym):
+            if key in _BUILTIN_SECTOR_MAP:
+                return _BUILTIN_SECTOR_MAP[key]
+        try:
+            import yfinance as yf
+
+            info = getattr(yf.Ticker(sym_up), "info", None)
+            if isinstance(info, dict):
+                sec = str(info.get("sector") or "").strip()
+                if sec:
+                    return sec
+        except Exception:
+            pass
+        return "Unknown"
+
+    def _get_days_to_earnings(self, symbol: str) -> Optional[int]:
+        """Retourne les jours avant prochains résultats avec cache TTL 6h."""
+        if self._earnings_fetcher is None:
+            return None
+        now_ts = time.time()
+        with self._lock:
+            cached = self._earnings_cache.get(symbol)
+            if cached is not None and (now_ts - cached[0]) < 21600.0:
+                return cached[1]
+        try:
+            days = self._earnings_fetcher(symbol)
+            val = int(days) if days is not None else None
+        except Exception:
+            val = None
+        with self._lock:
+            self._earnings_cache[symbol] = (now_ts, val)
+        return val
+
+    def _get_symbol_sector(self, symbol: str) -> str:
+        """Retourne le secteur normalisé du titre avec cache TTL 24h."""
+        if self._sector_fetcher is None:
+            return "Unknown"
+        now_ts = time.time()
+        with self._lock:
+            cached = self._sector_cache.get(symbol)
+            if cached is not None and (now_ts - cached[0]) < 86400.0:
+                return cached[1]
+        try:
+            sec = str(self._sector_fetcher(symbol) or "").strip() or "Unknown"
+        except Exception:
+            sec = "Unknown"
+        with self._lock:
+            self._sector_cache[symbol] = (now_ts, sec)
+        return sec
 
     # -------------------------------------------------------------------------
     # Journalisation & Persistance d'état
@@ -515,6 +719,16 @@ class AutoTraderEngine:
             self._peak_equity = float(best_snap.get("peak_equity", 0.0) or 0.0)
             self._current_equity = float(best_snap.get("current_equity", 0.0) or 0.0)
             self._drawdown_pct = float(best_snap.get("drawdown_pct", 0.0) or 0.0)
+            self._reconciliation_ok = bool(best_snap.get("reconciliation_ok", True))
+            self._reconciliation_error = best_snap.get("reconciliation_error")
+            self._last_reconciliation_at = best_snap.get("last_reconciliation_at")
+            restored_alerts = best_snap.get("manual_intervention_alerts")
+            if isinstance(restored_alerts, list):
+                self._manual_intervention_alerts = {
+                    str(a.get("key") or a.get("symbol") or idx): dict(a)
+                    for idx, a in enumerate(restored_alerts)
+                    if isinstance(a, dict)
+                }
             self._last_cycle_at = best_snap.get("last_cycle_at")
             self._last_vix = best_snap.get("last_vix")
             if best_snap.get("market_regime"):
@@ -569,6 +783,85 @@ class AutoTraderEngine:
             save_portfolio(pf, filepath=self.config.portfolio_path)
         else:
             save_portfolio(pf)
+
+    # -------------------------------------------------------------------------
+    # Réconciliation Alpaca & alertes d'intervention manuelle
+    # -------------------------------------------------------------------------
+    def _flag_manual_intervention(
+        self,
+        key: str,
+        symbol: str,
+        action: str,
+        title: str,
+        details: str,
+        order_id: str = "",
+        status: str = "",
+        cash: float = 0.0,
+        equity: float = 0.0,
+    ) -> None:
+        """Enregistre une alerte d'intervention manuelle requise et déclenche une notification critique si nouvelle."""
+        alert_key = str(key or symbol or "_GLOBAL_")
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        alert_obj = {
+            "key": alert_key,
+            "symbol": symbol,
+            "action": action,
+            "title": title,
+            "details": details,
+            "order_id": order_id,
+            "status": status,
+            "timestamp": now_str,
+        }
+        with self._lock:
+            prev = self._manual_intervention_alerts.get(alert_key)
+            should_notify = (
+                prev is None
+                or prev.get("action") != action
+                or prev.get("details") != details
+            )
+            self._manual_intervention_alerts[alert_key] = alert_obj
+        self._log("ERROR", f"[INTERVENTION MANUELLE] {title} — {details}", ticker=symbol)
+        if should_notify:
+            self._notifier.notify_protection(
+                alert_type="MANUAL_INTERVENTION",
+                title=title,
+                details=details,
+                symbol=symbol,
+                dry_run=self.config.dry_run,
+                cash=cash,
+                equity=equity,
+            )
+
+    def clear_manual_intervention(self, symbol: Optional[str] = None) -> int:
+        """Acquitte les alertes d'intervention manuelle (pour un symbole précis ou toutes si None)."""
+        removed = 0
+        with self._lock:
+            if symbol is None:
+                removed = len(self._manual_intervention_alerts)
+                self._manual_intervention_alerts.clear()
+                self._reconciliation_ok = True
+                self._reconciliation_error = None
+            else:
+                norm_target = normalize_symbol_for_alpaca(symbol)
+                keys_to_del = [
+                    k for k, v in self._manual_intervention_alerts.items()
+                    if k in (symbol, norm_target)
+                    or normalize_symbol_for_alpaca(str(v.get("symbol") or "")) == norm_target
+                ]
+                for k in keys_to_del:
+                    self._manual_intervention_alerts.pop(k, None)
+                    removed += 1
+                if "_RECONCILE_" not in self._manual_intervention_alerts:
+                    self._reconciliation_ok = True
+                    self._reconciliation_error = None
+        if removed > 0:
+            self._log(
+                "SYSTEM",
+                f"Alerte(s) d'intervention manuelle acquittée(s) ({removed}).",
+                ticker=str(symbol or ""),
+            )
+            self._persist_state()
+        return removed
 
     # -------------------------------------------------------------------------
     # Gestion des modèles entraînés
@@ -780,19 +1073,69 @@ class AutoTraderEngine:
         pending_buy_syms = set()
         pending_sell_syms = set()
         open_alpaca_orders: List[Dict[str, Any]] = []
+        reconciliation_halted = False
         if use_alpaca_live:
             ok_sync, _, sync_msg = self._broker.sync_local_portfolio_from_alpaca(
                 load_portfolio,
                 save_portfolio,
                 portfolio_path=cfg.portfolio_path,
             )
-            if not ok_sync:
-                self._log("WARN", f"Synchronisation Alpaca pré-cycle ignorée : {sync_msg}")
-            ok_oo, oo_info, _ = self._broker.get_open_orders_summary()
+            ok_oo, oo_info, oo_msg = self._broker.get_open_orders_summary()
             if ok_oo:
                 pending_buy_syms = set(oo_info.get("pending_buy_symbols") or ())
                 pending_sell_syms = set(oo_info.get("pending_sell_symbols") or ())
                 open_alpaca_orders = list(oo_info.get("open_orders") or [])
+            if not ok_sync or not ok_oo:
+                reconciliation_halted = True
+                err_parts = []
+                if not ok_sync:
+                    err_parts.append(f"synchro portefeuille: {sync_msg}")
+                if not ok_oo:
+                    err_parts.append(f"ordres ouverts: {oo_msg}")
+                err_detail = " | ".join(err_parts)
+                with self._lock:
+                    self._reconciliation_ok = False
+                    self._reconciliation_error = err_detail
+                self._flag_manual_intervention(
+                    key="_RECONCILE_",
+                    symbol="",
+                    action="RECONCILE_SYNC",
+                    title="Échec réconciliation Alpaca pré-cycle",
+                    details=(
+                        f"{err_detail} — Nouveaux achats suspendus (mode fail-closed) "
+                        "jusqu'à resynchronisation réussie."
+                    ),
+                )
+            else:
+                with self._lock:
+                    self._reconciliation_ok = True
+                    self._reconciliation_error = None
+                    self._last_reconciliation_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                    self._manual_intervention_alerts.pop("_RECONCILE_", None)
+
+        market_closed_halt = False
+        market_clock_note = ""
+        if use_alpaca_live and cfg.require_market_open_for_buys and not reconciliation_halted:
+            ok_clk, clk_info, _ = self._broker.get_clock()
+            if ok_clk:
+                if not clk_info.get("is_open", False):
+                    market_closed_halt = True
+                    next_open_str = str(clk_info.get("next_open") or "")[:16].replace("T", " ")
+                    market_clock_note = (
+                        f"MARCHÉ US FERMÉ ({next_open_str})" if next_open_str else "MARCHÉ US FERMÉ"
+                    )
+                    self._log("INFO", f"🕒 {market_clock_note} : nouveaux achats différés (protection anti-gap).")
+                elif cfg.pre_close_window_min > 0 and clk_info.get("timestamp") and clk_info.get("next_close"):
+                    try:
+                        now_dt = datetime.fromisoformat(str(clk_info["timestamp"]).replace("Z", "+00:00"))
+                        close_dt = datetime.fromisoformat(str(clk_info["next_close"]).replace("Z", "+00:00"))
+                        mins_to_close = (close_dt - now_dt).total_seconds() / 60.0
+                        if mins_to_close > float(cfg.pre_close_window_min):
+                            market_closed_halt = True
+                            market_clock_note = f"ATTENTE PRÉ-CLÔTURE ({int(mins_to_close)}m > {cfg.pre_close_window_min}m)"
+                            self._log("INFO", f"🕒 {market_clock_note} : achats différés jusqu'à la fenêtre pré-clôture.")
+                    except Exception:
+                        pass
         pf = self._load_pf()
         if not isinstance(pf.get("positions"), dict):
             pf["positions"] = {}
@@ -842,6 +1185,10 @@ class AutoTraderEngine:
 
             sl_price = pos.get("stop_loss")
             tp_price = pos.get("take_profit")
+            sl_changed = False
+            if not pos.get("opened_at"):
+                pos["opened_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                self._save_pf(pf)
 
             # Suivi du plus haut prix atteint depuis l'ouverture (base du Trailing Stop serré)
             prev_high = float(pos.get("highest_price") or avg_price or current_price)
@@ -850,12 +1197,46 @@ class AutoTraderEngine:
                 pos["highest_price"] = highest_price
                 self._save_pf(pf)
 
+            # 1a-bis. Bouclier Earnings : si résultats proches et position en gain, remonter le SL au Breakeven
+            if (
+                cfg.use_earnings_shield
+                and cfg.earnings_breakeven_protect
+                and cfg.earnings_blackout_days > 0
+                and avg_price > 0
+                and current_price > avg_price
+            ):
+                days_to_earn_pos = self._get_days_to_earnings(sym)
+                if (
+                    days_to_earn_pos is not None
+                    and 0 <= days_to_earn_pos <= cfg.earnings_blackout_days
+                    and (sl_price is None or float(sl_price) < avg_price)
+                ):
+                    pos["stop_loss"] = avg_price
+                    sl_price = avg_price
+                    sl_changed = True
+                    self._save_pf(pf)
+                    self._log(
+                        "PROTECT",
+                        f"🛡️ Bouclier Earnings ({sym}) : résultats dans J-{days_to_earn_pos} -> SL sécurisé au Breakeven ({avg_price:.2f} $)",
+                        ticker=sym,
+                    )
+                    self._notifier.notify_protection(
+                        alert_type="EARNINGS_BREAKEVEN",
+                        title=f"Bouclier Earnings {sym} (J-{days_to_earn_pos})",
+                        details=f"Résultats trimestriels imminents : Stop-Loss remonté au PRU ({avg_price:.2f} $).",
+                        symbol=sym,
+                        company_name=get_real_company_name(sym),
+                        dry_run=cfg.dry_run,
+                        cash=float(pf.get("cash", 0.0)),
+                    )
+
             # 1a. Breakeven Stop automatique à +1R (verrouillage 0 risque)
             if cfg.use_breakeven_stop and sl_price is not None and avg_price > 0 and sl_price < avg_price:
                 initial_risk = max(avg_price - sl_price, avg_price * 0.01)
                 if current_price >= avg_price + initial_risk:
                     pos["stop_loss"] = avg_price
                     sl_price = avg_price
+                    sl_changed = True
                     self._save_pf(pf)
                     self._log("INFO", f"Breakeven Stop activé : SL remonté à {avg_price:.2f} $", ticker=sym)
                     self._notifier.notify_protection(
@@ -880,6 +1261,7 @@ class AutoTraderEngine:
                     if sl_price is None or candidate_tsl > sl_price:
                         pos["stop_loss"] = candidate_tsl
                         sl_price = candidate_tsl
+                        sl_changed = True
                         self._save_pf(pf)
                         self._log(
                             "INFO",
@@ -899,6 +1281,18 @@ class AutoTraderEngine:
                 sell_reason = f"🛑 Stop-Loss / Trailing atteint ({current_price:.2f} <= {sl_price:.2f})"
             elif eval_res is not None and prob_buy <= cfg.sell_prob_threshold:
                 sell_reason = f"🔴 Signal IA Baissier (Prob={prob_buy*100:.1f}% <= {cfg.sell_prob_threshold*100:.0f}%)"
+            elif cfg.use_time_stop and cfg.time_stop_max_days > 0 and pos.get("opened_at"):
+                try:
+                    opened_dt = datetime.fromisoformat(str(pos["opened_at"])[:19].replace("Z", ""))
+                    held_days = (datetime.now() - opened_dt).total_seconds() / 86400.0
+                    band = abs(float(cfg.time_stop_stagnation_band_pct))
+                    if held_days >= float(cfg.time_stop_max_days) and (-band <= pnl_pct <= band):
+                        sell_reason = (
+                            f"⏱️ Time-Stop ({int(held_days)}j >= {cfg.time_stop_max_days}j, "
+                            f"PnL stagnant {pnl_pct:+.2f}%)"
+                        )
+                except Exception:
+                    pass
 
             if sell_reason:
                 est_pnl = (current_price - avg_price) * qty
@@ -931,12 +1325,85 @@ class AutoTraderEngine:
                         self._log("INFO", f"[ALPACA] Ordre de vente déjà en attente pour {sym}, doublon évité.", ticker=sym)
                         continue
                     if use_alpaca:
+                        ok_rec, rec_info, rec_msg = self._broker.reconcile_before_action(
+                            sym, "sell", requested_qty=qty, local_qty=qty
+                        )
+                        if not ok_rec:
+                            rec_code = str(rec_info.get("code") or "")
+                            if rec_code == "POSITION_ALREADY_CLOSED":
+                                self._log("INFO", f"[ALPACA] {rec_msg} — Resynchronisation locale.", ticker=sym)
+                                self._broker.sync_local_portfolio_from_alpaca(
+                                    load_portfolio, save_portfolio, portfolio_path=cfg.portfolio_path
+                                )
+                                self.clear_manual_intervention(alp_sym_norm)
+                                continue
+                            if rec_code == "DUPLICATE_OPEN_ORDER":
+                                pending_sell_syms.add(alp_sym_norm)
+                                self._log("INFO", f"[ALPACA] {rec_msg}", ticker=sym)
+                                continue
+                            self._flag_manual_intervention(
+                                key=alp_sym_norm,
+                                symbol=sym,
+                                action="SELL_BLOCKED",
+                                title=f"Sortie bloquée sur {sym} ({rec_code})",
+                                details=f"{rec_msg} | Motif initial: {sell_reason}",
+                                cash=float(pf.get("cash", 0.0)),
+                            )
+                            continue
+                        eff_sell_qty = float(rec_info.get("effective_qty") or qty)
+                        if rec_info.get("needs_cancel_stops_first") or rec_info.get("protective_stop_orders"):
+                            ok_cs, n_cs, msg_cs = self._broker.cancel_protective_stops(sym, source="AUTOPILOT")
+                            if not ok_cs:
+                                self._flag_manual_intervention(
+                                    key=alp_sym_norm,
+                                    symbol=sym,
+                                    action="SELL_BLOCKED",
+                                    title=f"Annulation Stop Broker échouée sur {sym}",
+                                    details=f"{msg_cs} | Motif initial: {sell_reason}",
+                                    cash=float(pf.get("cash", 0.0)),
+                                )
+                                continue
+                            if n_cs > 0:
+                                self._log(
+                                    "INFO",
+                                    f"[ALPACA] {n_cs} ordre(s) Stop-Loss natif(s) annulé(s) avant sortie sur {sym}.",
+                                    ticker=sym,
+                                )
                         ok_alp, alp_order, alp_msg = self._broker.close_position(sym, source="AUTOPILOT")
                         if not ok_alp:
-                            ok_alp, alp_order, alp_msg = self._broker.submit_order(sym, "sell", qty, source="AUTOPILOT")
+                            ok_alp, alp_order, alp_msg = self._broker.submit_order(
+                                sym, "sell", eff_sell_qty, source="AUTOPILOT"
+                            )
                         if not ok_alp:
-                            self._log("WARN", f"[ALPACA] Échec vente {sym}: {alp_msg}", ticker=sym)
+                            ord_st = str((alp_order or {}).get("status") or "").lower()
+                            ord_id = str((alp_order or {}).get("id") or "")
+                            self._log(
+                                "ERROR",
+                                f"[ALPACA] SORTIE REJETÉE / ÉCHEC VENTE {sym}: {alp_msg} — Intervention manuelle requise.",
+                                ticker=sym,
+                            )
+                            self._record_trade_event(
+                                "SELL FAILED (MANUAL CHECK)",
+                                sym,
+                                eff_sell_qty,
+                                current_price,
+                                f"[ALPACA {ord_st or 'failed'}] {alp_msg}",
+                                pnl=est_pnl,
+                                dry_run=False,
+                            )
+                            self._flag_manual_intervention(
+                                key=alp_sym_norm,
+                                symbol=sym,
+                                action="SELL_REJECTED",
+                                title=f"Sortie rejetée sur {sym} — Intervention manuelle requise",
+                                details=f"{alp_msg} | Motif initial: {sell_reason}",
+                                order_id=ord_id,
+                                status=ord_st,
+                                cash=float(pf.get("cash", 0.0)),
+                            )
                             continue
+                        with self._lock:
+                            self._manual_intervention_alerts.pop(alp_sym_norm, None)
                         alp_order_id = str(alp_order.get("id") or "")
                         alp_status = str(alp_order.get("status") or "").lower()
                         exec_px_alp = float(alp_order.get("filled_avg_price") or 0.0) or current_price
@@ -1031,9 +1498,70 @@ class AutoTraderEngine:
                         self._log("INFO", f"[ALPACA] Ordre de vente partielle déjà en attente pour {sym}, doublon évité.", ticker=sym)
                         continue
                     if use_alpaca:
-                        ok_alp, alp_order, alp_msg = self._broker.submit_order(sym, "sell", partial_qty, source="AUTOPILOT")
+                        ok_rec, rec_info, rec_msg = self._broker.reconcile_before_action(
+                            sym, "partial_sell", requested_qty=partial_qty, local_qty=qty
+                        )
+                        if not ok_rec:
+                            rec_code = str(rec_info.get("code") or "")
+                            if rec_code == "DUPLICATE_OPEN_ORDER":
+                                pending_sell_syms.add(alp_sym_norm)
+                                self._log("INFO", f"[ALPACA] {rec_msg}", ticker=sym)
+                                continue
+                            if rec_code == "POSITION_ALREADY_CLOSED":
+                                self._log("INFO", f"[ALPACA] {rec_msg} — Resynchronisation locale.", ticker=sym)
+                                self._broker.sync_local_portfolio_from_alpaca(
+                                    load_portfolio, save_portfolio, portfolio_path=cfg.portfolio_path
+                                )
+                                continue
+                            self._flag_manual_intervention(
+                                key=alp_sym_norm,
+                                symbol=sym,
+                                action="PARTIAL_SELL_BLOCKED",
+                                title=f"Vente partielle bloquée sur {sym} ({rec_code})",
+                                details=f"{rec_msg} | Motif: {partial_reason}",
+                                cash=float(pf.get("cash", 0.0)),
+                            )
+                            continue
+                        eff_partial_qty = float(rec_info.get("effective_qty") or partial_qty)
+                        if rec_info.get("needs_cancel_stops_first") or rec_info.get("protective_stop_orders"):
+                            ok_cs, n_cs, msg_cs = self._broker.cancel_protective_stops(sym, source="AUTOPILOT")
+                            if not ok_cs:
+                                self._flag_manual_intervention(
+                                    key=alp_sym_norm,
+                                    symbol=sym,
+                                    action="PARTIAL_SELL_BLOCKED",
+                                    title=f"Annulation Stop Broker échouée sur {sym}",
+                                    details=f"{msg_cs} | Motif: {partial_reason}",
+                                    cash=float(pf.get("cash", 0.0)),
+                                )
+                                continue
+                            if n_cs > 0:
+                                self._log(
+                                    "INFO",
+                                    f"[ALPACA] {n_cs} stop(s) protecteur(s) annulé(s) avant vente partielle {sym}.",
+                                    ticker=sym,
+                                )
+                        ok_alp, alp_order, alp_msg = self._broker.submit_order(
+                            sym, "sell", eff_partial_qty, source="AUTOPILOT"
+                        )
                         if not ok_alp:
-                            self._log("WARN", f"[ALPACA] Échec vente partielle {sym}: {alp_msg}", ticker=sym)
+                            ord_st = str((alp_order or {}).get("status") or "").lower()
+                            ord_id = str((alp_order or {}).get("id") or "")
+                            self._log(
+                                "ERROR",
+                                f"[ALPACA] VENTE PARTIELLE REJETÉE {sym}: {alp_msg} — Intervention manuelle requise.",
+                                ticker=sym,
+                            )
+                            self._flag_manual_intervention(
+                                key=alp_sym_norm,
+                                symbol=sym,
+                                action="PARTIAL_SELL_REJECTED",
+                                title=f"Vente partielle rejetée sur {sym} — Intervention manuelle requise",
+                                details=f"{alp_msg} | Motif: {partial_reason}",
+                                order_id=ord_id,
+                                status=ord_st,
+                                cash=float(pf.get("cash", 0.0)),
+                            )
                             continue
                         alp_order_id = str(alp_order.get("id") or "")
                         alp_status = str(alp_order.get("status") or "").lower()
@@ -1057,6 +1585,12 @@ class AutoTraderEngine:
                             rem_pos["partial_tp_taken"] = True
                             if avg_price > 0 and (rem_pos.get("stop_loss") is None or rem_pos["stop_loss"] < avg_price):
                                 rem_pos["stop_loss"] = avg_price
+                            if use_alpaca and cfg.use_broker_stop_loss and rem_pos.get("stop_loss"):
+                                ok_bs, bs_id, _ = self._broker.sync_broker_stop_loss(
+                                    sym, float(rem_pos.get("qty", 0.0)), float(rem_pos["stop_loss"]), source="AUTOPILOT"
+                                )
+                                if ok_bs and bs_id:
+                                    rem_pos["broker_stop_order_id"] = bs_id
                         self._save_pf(pf)
                         realized = pf["history"][-1].get("pnl", est_partial_pnl) if pf["history"] else est_partial_pnl
                         with self._lock:
@@ -1089,6 +1623,28 @@ class AutoTraderEngine:
                         )
                     else:
                         self._log("WARN", f"Échec vente partielle {sym}: {msg}", ticker=sym)
+            else:
+                if (
+                    use_alpaca_live
+                    and not cfg.dry_run
+                    and cfg.use_broker_stop_loss
+                    and sl_price is not None
+                    and float(sl_price) > 0
+                    and (sl_changed or not pos.get("broker_stop_order_id"))
+                ):
+                    ok_bs, bs_id, bs_msg = self._broker.sync_broker_stop_loss(
+                        sym, qty, float(sl_price), source="AUTOPILOT"
+                    )
+                    if ok_bs and bs_id:
+                        pos["broker_stop_order_id"] = bs_id
+                        self._save_pf(pf)
+                        self._log(
+                            "PROTECT",
+                            f"[ALPACA] Stop-Loss natif synchronisé {sym} @ {float(sl_price):.2f} $ (ID: {bs_id})",
+                            ticker=sym,
+                        )
+                    elif not ok_bs:
+                        self._log("WARN", f"[ALPACA] Synchro Stop-Loss natif ignorée pour {sym}: {bs_msg}", ticker=sym)
 
         # ---------------------------------------------------------------------
         # PHASE 2 : CALCUL ÉQUITÉ & COUPE-CIRCUITS INSTITUTIONNELS
@@ -1168,6 +1724,37 @@ class AutoTraderEngine:
         candidates: List[Dict[str, Any]] = []
         all_rankings: List[Dict[str, Any]] = []
 
+        with self._lock:
+            manual_exit_halt = use_alpaca_live and any(
+                a.get("action") in ("SELL_REJECTED", "SELL_BLOCKED", "PARTIAL_SELL_REJECTED", "PARTIAL_SELL_BLOCKED")
+                for a in self._manual_intervention_alerts.values()
+            )
+        buy_safety_halted = bool(reconciliation_halted or manual_exit_halt)
+
+        # Calcul de l'exposition sectorielle actuelle (positions ouvertes + ordres BUY en attente)
+        sector_counts: Dict[str, int] = {}
+        sector_values: Dict[str, float] = {}
+        if cfg.use_sector_cap:
+            for p_sym, p_data in (pf.get("positions") or {}).items():
+                p_qty = float(p_data.get("qty", 0.0) or 0.0)
+                if p_qty <= 0:
+                    continue
+                p_sec = self._get_symbol_sector(p_sym)
+                p_px = float(price_cache.get(p_sym) or p_data.get("avg_price") or 0.0)
+                sector_counts[p_sec] = sector_counts.get(p_sec, 0) + 1
+                sector_values[p_sec] = sector_values.get(p_sec, 0.0) + (p_qty * p_px)
+            held_for_sec = {normalize_symbol_for_alpaca(k) for k, p in (pf.get("positions") or {}).items() if p.get("qty", 0) > 0}
+            for oo in open_alpaca_orders:
+                if oo.get("side") == "buy":
+                    oo_sym = str(oo.get("symbol") or "")
+                    if not oo_sym or oo_sym in held_for_sec:
+                        continue
+                    oo_sec = self._get_symbol_sector(oo_sym)
+                    oo_px = float(price_cache.get(oo_sym, 0.0) or oo.get("limit_price") or 0.0)
+                    sector_counts[oo_sec] = sector_counts.get(oo_sec, 0) + 1
+                    if oo_px > 0:
+                        sector_values[oo_sec] = sector_values.get(oo_sec, 0.0) + (float(oo.get("qty", 0.0)) * oo_px)
+
         for raw_sym in cfg.tickers:
             if self._stop_event.is_set():
                 break
@@ -1193,8 +1780,23 @@ class AutoTraderEngine:
 
             wfa_pf = ev["metrics"].get("Profit Factor") if isinstance(ev.get("metrics"), dict) else None
             wfa_sharpe = ev["metrics"].get("Sharpe Ratio") if isinstance(ev.get("metrics"), dict) else None
+            days_to_earn = (
+                self._get_days_to_earnings(sym)
+                if (cfg.use_earnings_shield and cfg.earnings_blackout_days > 0)
+                else None
+            )
+            cand_sector = self._get_symbol_sector(sym) if cfg.use_sector_cap else "Unknown"
+            is_capped_sector = bool(cfg.use_sector_cap and cand_sector not in ("", "Unknown", "ETF / Index"))
+            ev["sector"] = cand_sector
+            ev["earnings_days"] = days_to_earn
 
-            if already_held:
+            if buy_safety_halted:
+                eligible = False
+                status_note = "BLOQUÉ RÉCONCILIATION / INTERVENTION MANUELLE"
+            elif market_closed_halt:
+                eligible = False
+                status_note = market_clock_note
+            elif already_held:
                 eligible = False
                 status_note = "EN PORTEFEUILLE"
             elif has_pending_buy:
@@ -1203,6 +1805,15 @@ class AutoTraderEngine:
             elif in_cooldown:
                 eligible = False
                 status_note = "COOLDOWN"
+            elif days_to_earn is not None and 0 <= days_to_earn <= cfg.earnings_blackout_days:
+                eligible = False
+                status_note = f"BOUCLIER EARNINGS (J-{days_to_earn})"
+            elif is_capped_sector and cfg.max_positions_per_sector > 0 and sector_counts.get(cand_sector, 0) >= cfg.max_positions_per_sector:
+                eligible = False
+                status_note = f"PLAFOND SECTEUR ({cand_sector} {sector_counts[cand_sector]}/{cfg.max_positions_per_sector})"
+            elif is_capped_sector and cfg.max_sector_exposure_pct > 0 and equity > 0 and (sector_values.get(cand_sector, 0.0) / equity * 100.0) >= cfg.max_sector_exposure_pct:
+                eligible = False
+                status_note = f"EXPO SECTEUR MAX ({cand_sector} >= {cfg.max_sector_exposure_pct:.0f}%)"
             elif vix_halted:
                 eligible = False
                 status_note = f"BLOQUÉ VIX ({current_vix:.1f})"
@@ -1235,6 +1846,8 @@ class AutoTraderEngine:
                 "wfa_sharpe": round(float(wfa_sharpe), 2) if wfa_sharpe is not None else None,
                 "trend": ev["trend_status"],
                 "rsi": ev["rsi_status"],
+                "sector": cand_sector,
+                "earnings_days": days_to_earn,
                 "status": status_note,
             }
             all_rankings.append(rank_row)
@@ -1272,7 +1885,30 @@ class AutoTraderEngine:
             sym = cand["symbol"]
             if use_alpaca_live and normalize_symbol_for_alpaca(sym) in pending_buy_syms:
                 continue
+
+            cand_sector = str(cand.get("sector") or "Unknown")
+            is_capped_sector = bool(cfg.use_sector_cap and cand_sector not in ("", "Unknown", "ETF / Index"))
+            if is_capped_sector and cfg.max_positions_per_sector > 0 and sector_counts.get(cand_sector, 0) >= cfg.max_positions_per_sector:
+                self._log(
+                    "INFO",
+                    f"🛡️ Plafond secteur ({cand_sector} {sector_counts[cand_sector]}/{cfg.max_positions_per_sector}) : achat {sym} ignoré.",
+                    ticker=sym,
+                )
+                continue
+
             target_alloc = min(equity * (effective_pos_pct / 100.0), avail_cash)
+            if is_capped_sector and cfg.max_sector_exposure_pct > 0 and equity > 0:
+                max_sector_val = equity * (cfg.max_sector_exposure_pct / 100.0)
+                remaining_sector_val = max_sector_val - sector_values.get(cand_sector, 0.0)
+                if remaining_sector_val <= 0:
+                    self._log(
+                        "INFO",
+                        f"🛡️ Exposition max secteur {cand_sector} ({cfg.max_sector_exposure_pct:.0f}%) atteinte : achat {sym} ignoré.",
+                        ticker=sym,
+                    )
+                    continue
+                target_alloc = min(target_alloc, remaining_sector_val)
+
             live_buy_px = self._price_fetcher(sym) if cfg.use_live_intraday_price else None
             px = float(live_buy_px) if (live_buy_px is not None and float(live_buy_px) > 0) else cand["price"]
             # Prévoir marge slippage + commission (0.2%)
@@ -1292,6 +1928,9 @@ class AutoTraderEngine:
                 self._record_trade_event("BUY", sym, qty, px, buy_reason, dry_run=True)
                 buys_executed.append({"symbol": sym, "qty": qty, "price": px, "score": cand["score"], "reason": buy_reason})
                 slots_available -= 1
+                if cfg.use_sector_cap:
+                    sector_counts[cand_sector] = sector_counts.get(cand_sector, 0) + 1
+                    sector_values[cand_sector] = sector_values.get(cand_sector, 0.0) + (qty * px)
                 est_sl = (px - 1.5 * atr_val) if (cfg.use_atr_stops and atr_val > 0) else (px * (1.0 - cfg.stop_loss_pct / 100.0) if cfg.stop_loss_pct > 0 else None)
                 est_tp = (px + 3.0 * atr_val) if (cfg.use_atr_stops and atr_val > 0) else (px * (1.0 + cfg.take_profit_pct / 100.0) if cfg.take_profit_pct > 0 else None)
                 self._notifier.notify_order(
@@ -1318,7 +1957,38 @@ class AutoTraderEngine:
                 alp_order_id = ""
                 use_alpaca = use_alpaca_live
                 if use_alpaca:
-                    ok_alp, alp_order, alp_msg = self._broker.submit_order(sym, "buy", qty, source="AUTOPILOT")
+                    ok_rec, rec_info, rec_msg = self._broker.reconcile_before_action(
+                        sym, "buy", requested_qty=qty
+                    )
+                    if not ok_rec:
+                        rec_code = str(rec_info.get("code") or "")
+                        if rec_code == "DUPLICATE_OPEN_ORDER":
+                            pending_buy_syms.add(normalize_symbol_for_alpaca(sym))
+                        if rec_info.get("manual_intervention_required"):
+                            self._flag_manual_intervention(
+                                key=f"BUY_{normalize_symbol_for_alpaca(sym)}",
+                                symbol=sym,
+                                action="BUY_BLOCKED",
+                                title=f"Achat bloqué par réconciliation sur {sym} ({rec_code})",
+                                details=rec_msg,
+                                cash=float(pf.get("cash", 0.0)),
+                                equity=equity,
+                            )
+                        else:
+                            self._log("WARN", f"[ALPACA] {rec_msg}", ticker=sym)
+                        continue
+                    if cfg.use_limit_buy_protection and cfg.limit_buy_slippage_pct > 0 and qty >= 1 and abs(qty - round(qty)) < 1e-6:
+                        limit_px = round(px * (1.0 + float(cfg.limit_buy_slippage_pct) / 100.0), 2)
+                        ok_alp, alp_order, alp_msg = self._broker.submit_order(
+                            sym,
+                            "buy",
+                            qty,
+                            order_type="limit",
+                            limit_price=limit_px,
+                            source="AUTOPILOT",
+                        )
+                    else:
+                        ok_alp, alp_order, alp_msg = self._broker.submit_order(sym, "buy", qty, source="AUTOPILOT")
                     if not ok_alp:
                         self._log("WARN", f"[ALPACA] Échec achat {sym}: {alp_msg}", ticker=sym)
                         continue
@@ -1338,6 +2008,9 @@ class AutoTraderEngine:
                         )
                         self._record_trade_event("BUY (PENDING ALPACA)", sym, qty, exec_px_alp, f"[ALPACA {alp_status}] {buy_reason}", dry_run=False)
                         buys_executed.append({"symbol": sym, "qty": qty, "price": exec_px_alp, "score": cand["score"], "reason": buy_reason, "status": alp_status})
+                        if cfg.use_sector_cap:
+                            sector_counts[cand_sector] = sector_counts.get(cand_sector, 0) + 1
+                            sector_values[cand_sector] = sector_values.get(cand_sector, 0.0) + (qty * exec_px_alp)
                         self._notifier.notify_order(
                             action="BUY",
                             symbol=sym,
@@ -1370,6 +2043,7 @@ class AutoTraderEngine:
                     # Ajuster SL/TP si l'utilisateur a défini des seuils % plus protecteurs/ciblés
                     pos = pf["positions"].get(sym)
                     if pos is not None:
+                        pos["opened_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                         if use_alpaca:
                             pos["broker"] = "ALPACA"
                         exec_px = pos["avg_price"]
@@ -1378,6 +2052,19 @@ class AutoTraderEngine:
                                 pos["stop_loss"] = exec_px * (1.0 - cfg.stop_loss_pct / 100.0)
                             if cfg.take_profit_pct > 0:
                                 pos["take_profit"] = exec_px * (1.0 + cfg.take_profit_pct / 100.0)
+                        if use_alpaca and cfg.use_broker_stop_loss and pos.get("stop_loss") and float(pos["stop_loss"]) > 0:
+                            ok_bs, bs_id, bs_msg = self._broker.sync_broker_stop_loss(
+                                sym, qty, float(pos["stop_loss"]), source="AUTOPILOT"
+                            )
+                            if ok_bs and bs_id:
+                                pos["broker_stop_order_id"] = bs_id
+                                self._log(
+                                    "PROTECT",
+                                    f"[ALPACA] Stop-Loss natif placé {sym} @ {float(pos['stop_loss']):.2f} $ (ID: {bs_id})",
+                                    ticker=sym,
+                                )
+                            elif not ok_bs:
+                                self._log("WARN", f"[ALPACA] Stop-Loss natif non placé pour {sym}: {bs_msg}", ticker=sym)
                     self._save_pf(pf)
                     with self._lock:
                         self._total_buys += 1
@@ -1387,6 +2074,9 @@ class AutoTraderEngine:
                     buys_executed.append({"symbol": sym, "qty": qty, "price": exec_px_alp, "score": cand["score"], "reason": buy_reason})
                     slots_available -= 1
                     exec_price_actual = float(pos.get("avg_price", exec_px_alp)) if pos is not None else exec_px_alp
+                    if cfg.use_sector_cap:
+                        sector_counts[cand_sector] = sector_counts.get(cand_sector, 0) + 1
+                        sector_values[cand_sector] = sector_values.get(cand_sector, 0.0) + (qty * exec_price_actual)
                     self._notifier.notify_order(
                         action="BUY",
                         symbol=sym,
@@ -1412,6 +2102,15 @@ class AutoTraderEngine:
 
         # Mise à jour finale des métriques de cycle
         equity_after = self._compute_portfolio_equity(pf, price_cache)
+        sector_exposure_summary = {
+            sec: {
+                "count": int(cnt),
+                "value": round(sector_values.get(sec, 0.0), 2),
+                "exposure_pct": round((sector_values.get(sec, 0.0) / equity_after * 100.0), 2) if equity_after > 0 else 0.0,
+            }
+            for sec, cnt in sorted(sector_counts.items())
+            if cnt > 0
+        }
         with self._lock:
             self._last_error = None
             self._cycle_count += 1
@@ -1420,6 +2119,7 @@ class AutoTraderEngine:
             if equity_after > self._peak_equity:
                 self._peak_equity = equity_after
             self._last_rankings = all_rankings[:50]
+            self._sector_exposure = sector_exposure_summary
             self._equity_history.append({
                 "time": self._last_cycle_at,
                 "cycle": self._cycle_count,
@@ -1447,6 +2147,7 @@ class AutoTraderEngine:
             "cash": float(pf.get("cash", 0.0)),
             "open_positions": len(pf.get("positions", {})),
             "rankings_count": len(all_rankings),
+            "sector_exposure": sector_exposure_summary,
         }
 
     # -------------------------------------------------------------------------
@@ -1648,6 +2349,11 @@ class AutoTraderEngine:
             self._current_equity = 100000.0
             self._drawdown_pct = 0.0
             self._drawdown_halted = False
+            self._reconciliation_ok = True
+            self._reconciliation_error = None
+            self._last_reconciliation_at = None
+            self._manual_intervention_alerts = {}
+            self._sector_exposure = {}
             self._last_cycle_at = None
             self._last_rankings = []
             self._trade_events = []
@@ -1738,9 +2444,15 @@ class AutoTraderEngine:
                 "current_equity": round(self._current_equity, 2),
                 "drawdown_pct": round(self._drawdown_pct, 2),
                 "drawdown_halted": self._drawdown_halted,
+                "reconciliation_ok": self._reconciliation_ok,
+                "reconciliation_error": self._reconciliation_error,
+                "last_reconciliation_at": self._last_reconciliation_at,
+                "manual_intervention_required": bool(self._manual_intervention_alerts),
+                "manual_intervention_alerts": [dict(a) for a in self._manual_intervention_alerts.values()],
                 "last_vix": self._last_vix,
                 "market_regime": self._market_regime,
                 "effective_position_pct": self._effective_position_pct,
+                "sector_exposure": dict(self._sector_exposure),
                 "trained_models_count": len(self._trained_models),
                 "trained_symbols": sorted(self._trained_models.keys()),
                 "last_rankings": list(self._last_rankings),

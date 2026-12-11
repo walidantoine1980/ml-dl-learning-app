@@ -10,6 +10,7 @@ Exécution :
 ===============================================================================
 """
 
+import json
 import os
 import sys
 import tempfile
@@ -802,6 +803,360 @@ class TestAutoTraderEngine(unittest.TestCase):
             engine_reloaded = AutoTraderEngine(state_file=state_path)
             self.assertEqual(engine_reloaded.get_status()["equity_history"], [])
             self.assertEqual(engine_reloaded.get_status()["cycle_count"], 0)
+
+    def test_15_alpaca_reconciliation_fail_closed_and_rejected_exit_manual_intervention(self):
+        """Vérifie la réconciliation fail-closed Alpaca et l'alerte d'intervention manuelle sur sortie rejetée."""
+        from alpaca_broker import AlpacaBrokerClient, AlpacaConfig
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pf_path = os.path.join(tmpdir, "pf_alp_rec.json")
+            state_path = os.path.join(tmpdir, "state_alp_rec.json")
+            save_portfolio(
+                {
+                    "cash": 80000.0,
+                    "positions": {
+                        "AAPL": {"qty": 10.0, "avg_price": 200.0, "stop_loss": 190.0, "take_profit": 240.0}
+                    },
+                    "history": [],
+                },
+                filepath=pf_path,
+                allow_reset=True,
+            )
+
+            mode = {"sync_down": False, "reject_sell": True}
+            placed_buys = []
+
+            def _mock_http(method, url, headers, payload, timeout):
+                if mode["sync_down"] and method == "GET" and url.endswith("/v2/positions"):
+                    return 503, json.dumps({"message": "alpaca api timeout"})
+                if method == "GET" and url.endswith("/v2/account"):
+                    return 200, json.dumps({
+                        "id": "acc-1", "account_number": "PA1", "status": "ACTIVE",
+                        "cash": "80000.00", "equity": "81800.00", "buying_power": "160000.00",
+                    })
+                if method == "GET" and url.endswith("/v2/positions"):
+                    return 200, json.dumps([{
+                        "symbol": "AAPL", "qty": "10", "qty_available": "10", "side": "long",
+                        "avg_entry_price": "200.00", "current_price": "180.00",
+                        "market_value": "1800.00", "cost_basis": "2000.00",
+                    }])
+                if method == "GET" and "/v2/orders?" in url:
+                    return 200, json.dumps([])
+                if method == "DELETE" and "/v2/positions/" in url:
+                    return 200, json.dumps({
+                        "id": "ord-close-rej", "symbol": "AAPL", "side": "sell",
+                        "type": "market", "time_in_force": "day",
+                        "status": "rejected" if mode["reject_sell"] else "filled",
+                        "qty": "10", "filled_qty": "0" if mode["reject_sell"] else "10",
+                        "filled_avg_price": None if mode["reject_sell"] else "180.00",
+                    })
+                if method == "POST" and url.endswith("/v2/orders"):
+                    if payload.get("side") == "buy":
+                        placed_buys.append(payload["symbol"])
+                    return 200, json.dumps({
+                        "id": "ord-sub-rej", "symbol": payload["symbol"], "side": payload["side"],
+                        "type": "market", "time_in_force": "day", "status": "rejected",
+                        "qty": payload["qty"], "filled_qty": "0",
+                    })
+                return 404, json.dumps({"message": f"Unhandled {method} {url}"})
+
+            prot_events = []
+            broker = AlpacaBrokerClient(
+                config=AlpacaConfig(enabled=True, paper=False, api_key="PK", secret_key="SK"),
+                http_requester=_mock_http,
+                fill_poll_attempts=0,
+                fill_poll_delay=0.0,
+            )
+            notifier = NotificationDispatcher(NotificationConfig(enabled=True, notify_on_protection=True))
+            notifier.notify_protection = lambda **kw: prot_events.append(kw) or True
+
+            engine = AutoTraderEngine(
+                data_fetcher=lambda s, p, i: _make_ohlcv_df(base_price=180.0, final_price=180.0),
+                macro_fetcher=lambda p, i: None,
+                price_fetcher=lambda s: 180.0,
+                state_file=state_path,
+                notifier=notifier,
+                broker=broker,
+            )
+            engine.config = AutoTraderConfig(
+                tickers=["AAPL", "MSFT"],
+                dry_run=False,
+                use_rsi_shield=False,
+                use_wfa_quality_filter=False,
+                portfolio_path=pf_path,
+            )
+            engine.register_models({
+                "AAPL": _StubTrader(prob_value=0.35),
+                "MSFT": _StubTrader(prob_value=0.80),
+            })
+
+            # 1. Sortie SL rejetée sur AAPL -> alerte intervention manuelle + aucun nouvel achat sur MSFT
+            res1 = engine.run_single_cycle()
+            st1 = engine.get_status()
+            self.assertTrue(st1["manual_intervention_required"])
+            self.assertTrue(any(a["action"] == "SELL_REJECTED" and a["symbol"] == "AAPL" for a in st1["manual_intervention_alerts"]))
+            self.assertTrue(any(e.get("alert_type") == "MANUAL_INTERVENTION" for e in prot_events))
+            self.assertEqual(placed_buys, [], "Aucun achat ne doit être tenté tant qu'une sortie est rejetée.")
+            self.assertEqual(len(res1["sells"]), 0)
+
+            # 2. Acquittement manuel puis panne de réconciliation pré-cycle -> fail-closed bloque aussi les achats
+            self.assertGreaterEqual(engine.clear_manual_intervention(), 1)
+            mode["sync_down"] = True
+            engine.run_single_cycle()
+            st2 = engine.get_status()
+            self.assertFalse(st2["reconciliation_ok"])
+            self.assertTrue(st2["manual_intervention_required"])
+            self.assertEqual(placed_buys, [], "Le mode fail-closed doit bloquer tout achat si Alpaca est injoignable.")
+
+    def test_16_earnings_shield_and_sector_exposure_cap(self):
+        """Vérifie le Bouclier Earnings (blackout + SL breakeven) et le Plafond d'Exposition par Secteur."""
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pf_path = os.path.join(tmpdir, "pf_es.json")
+            state_path = os.path.join(tmpdir, "state_es.json")
+            save_portfolio(
+                {
+                    "cash": 90000.0,
+                    "positions": {
+                        # Position déjà en gain avec SL sous PRU et earnings dans 2 jours -> doit remonter au PRU
+                        "MSFT": {"qty": 50.0, "avg_price": 200.0, "stop_loss": 185.0, "take_profit": 260.0}
+                    },
+                    "history": [],
+                },
+                filepath=pf_path,
+                allow_reset=True,
+            )
+
+            prot_events = []
+            notifier = NotificationDispatcher(NotificationConfig(enabled=True, notify_on_protection=True))
+            notifier.notify_protection = lambda **kw: prot_events.append(kw) or True
+
+            earnings_map = {"MSFT": 2, "TSLA": 2, "NVDA": 15, "AMD": 20, "AVGO": 25, "LLY": 30}
+            sector_map = {
+                "MSFT": "Technology",
+                "TSLA": "Consumer Cyclical",
+                "NVDA": "Semiconductors",
+                "AMD": "Semiconductors",
+                "AVGO": "Semiconductors",
+                "LLY": "Healthcare",
+            }
+
+            engine = AutoTraderEngine(
+                data_fetcher=lambda s, p, i: _make_ohlcv_df(base_price=210.0, final_price=210.0),
+                macro_fetcher=lambda p, i: None,
+                price_fetcher=lambda s: 210.0,
+                state_file=state_path,
+                notifier=notifier,
+                earnings_fetcher=lambda s: earnings_map.get(s),
+                sector_fetcher=lambda s: sector_map.get(s, "Unknown"),
+            )
+            engine.config = AutoTraderConfig(
+                tickers=["TSLA", "NVDA", "AMD", "AVGO", "LLY"],
+                max_open_positions=6,
+                position_size_pct=15.0,
+                use_rsi_shield=False,
+                use_wfa_quality_filter=False,
+                use_earnings_shield=True,
+                earnings_blackout_days=3,
+                earnings_breakeven_protect=True,
+                use_sector_cap=True,
+                max_positions_per_sector=2,
+                max_sector_exposure_pct=25.0,
+                portfolio_path=pf_path,
+            )
+            engine.register_models({
+                "MSFT": _StubTrader(prob_value=0.65),
+                "TSLA": _StubTrader(prob_value=0.95),
+                "NVDA": _StubTrader(prob_value=0.90),
+                "AMD": _StubTrader(prob_value=0.88),
+                "AVGO": _StubTrader(prob_value=0.86),
+                "LLY": _StubTrader(prob_value=0.84),
+            })
+
+            res = engine.run_single_cycle()
+            bought_syms = [b["symbol"] for b in res["buys"]]
+
+            # 1. TSLA (earnings J-2) bloqué par Bouclier Earnings
+            self.assertNotIn("TSLA", bought_syms)
+            tsla_rank = next(r for r in engine.get_status()["last_rankings"] if r["symbol"] == "TSLA")
+            self.assertIn("EARNINGS", tsla_rank["status"])
+
+            # 2. MSFT (position ouverte en gain, earnings J-2) -> SL sécurisé au moins au PRU (200.0)
+            pf_after = load_portfolio(filepath=pf_path)
+            self.assertGreaterEqual(float(pf_after["positions"]["MSFT"]["stop_loss"]), 200.0)
+            self.assertTrue(any(e.get("alert_type") == "EARNINGS_BREAKEVEN" and e.get("symbol") == "MSFT" for e in prot_events))
+
+            # 3. Semi-conducteurs : max 2 positions & expo max 25% -> AVGO bloqué, LLY (Healthcare) acheté
+            semi_buys = [s for s in bought_syms if s in ("NVDA", "AMD", "AVGO")]
+            self.assertLessEqual(len(semi_buys), 2)
+            self.assertNotIn("AVGO", bought_syms)
+            self.assertIn("LLY", bought_syms)
+            self.assertIn("Semiconductors", res.get("sector_exposure", {}))
+            self.assertLessEqual(res["sector_exposure"]["Semiconductors"]["exposure_pct"], 25.5)
+
+    def test_17_market_clock_limit_buy_broker_stop_and_time_stop(self):
+        """Vérifie le filtre horloge marché (#4), l'achat Limite protégé (#4), le Stop Broker (#5) et le Time-Stop (#2)."""
+        from datetime import datetime, timedelta
+        from alpaca_broker import AlpacaBrokerClient, AlpacaConfig
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pf_path = os.path.join(tmpdir, "pf_live452.json")
+            state_path = os.path.join(tmpdir, "state_live452.json")
+            old_opened = (datetime.now() - timedelta(days=20)).strftime("%Y-%m-%d %H:%M:%S")
+            save_portfolio(
+                {
+                    "cash": 85000.0,
+                    "positions": {
+                        "ZOMB": {
+                            "qty": 10.0,
+                            "avg_price": 100.0,
+                            "stop_loss": 92.0,
+                            "take_profit": 130.0,
+                            "opened_at": old_opened,
+                        }
+                    },
+                    "history": [],
+                },
+                filepath=pf_path,
+                allow_reset=True,
+            )
+
+            clock_state = {"is_open": False}
+            orders_store = [
+                {
+                    "id": "ord-stop-zomb",
+                    "symbol": "ZOMB",
+                    "side": "sell",
+                    "type": "stop",
+                    "time_in_force": "gtc",
+                    "status": "new",
+                    "qty": "10",
+                    "stop_price": "92.0",
+                    "filled_qty": "0",
+                }
+            ]
+            alp_pos = [
+                {
+                    "symbol": "ZOMB",
+                    "qty": "10",
+                    "qty_available": "0",
+                    "side": "long",
+                    "avg_entry_price": "100.00",
+                    "current_price": "100.50",
+                    "market_value": "1005.00",
+                    "cost_basis": "1000.00",
+                }
+            ]
+            posted_orders = []
+            seq = {"n": 0}
+
+            def _mock_http(method, url, headers, payload, timeout):
+                if method == "GET" and url.endswith("/v2/clock"):
+                    return 200, json.dumps({
+                        "is_open": clock_state["is_open"],
+                        "next_open": "2026-12-10T14:30:00Z",
+                        "next_close": "2026-12-10T21:00:00Z",
+                        "timestamp": "2026-12-10T15:00:00Z",
+                    })
+                if method == "GET" and url.endswith("/v2/account"):
+                    return 200, json.dumps({
+                        "id": "acc-1", "account_number": "PA1", "status": "ACTIVE",
+                        "cash": "85000.00", "equity": "86005.00", "buying_power": "170000.00",
+                    })
+                if method == "GET" and url.endswith("/v2/positions"):
+                    return 200, json.dumps(alp_pos)
+                if method == "GET" and "/v2/orders?" in url:
+                    if "status=open" in url:
+                        return 200, json.dumps([o for o in orders_store if o["status"] == "new"])
+                    return 200, json.dumps(orders_store)
+                if method == "DELETE" and "/v2/orders/" in url:
+                    oid = url.rsplit("/", 1)[-1].split("?")[0]
+                    for o in orders_store:
+                        if o["id"] == oid:
+                            o["status"] = "canceled"
+                            for p in alp_pos:
+                                if p["symbol"] == o["symbol"]:
+                                    p["qty_available"] = p["qty"]
+                    return 204, ""
+                if method == "DELETE" and "/v2/positions/" in url:
+                    sym = url.rsplit("/", 1)[-1].split("?")[0]
+                    alp_pos[:] = [p for p in alp_pos if p["symbol"] != sym]
+                    return 200, json.dumps({
+                        "id": "ord-close-zomb", "symbol": sym, "side": "sell",
+                        "type": "market", "time_in_force": "day", "status": "filled",
+                        "qty": "10", "filled_qty": "10", "filled_avg_price": "100.50",
+                    })
+                if method == "POST" and url.endswith("/v2/orders"):
+                    seq["n"] += 1
+                    oid = f"ord-{seq['n']}"
+                    posted_orders.append(dict(payload))
+                    if payload.get("type") == "stop":
+                        ord_obj = {
+                            "id": oid, "symbol": payload["symbol"], "side": "sell",
+                            "type": "stop", "time_in_force": "gtc", "status": "new",
+                            "qty": payload["qty"], "stop_price": payload.get("stop_price"),
+                            "filled_qty": "0",
+                        }
+                        orders_store.append(ord_obj)
+                        return 200, json.dumps(ord_obj)
+                    ord_obj = {
+                        "id": oid, "symbol": payload["symbol"], "side": payload["side"],
+                        "type": payload["type"], "time_in_force": payload["time_in_force"],
+                        "status": "filled", "qty": payload["qty"], "filled_qty": payload["qty"],
+                        "filled_avg_price": "100.00", "limit_price": payload.get("limit_price"),
+                    }
+                    orders_store.append(ord_obj)
+                    return 200, json.dumps(ord_obj)
+                return 404, json.dumps({"message": f"Unhandled {method} {url}"})
+
+            broker = AlpacaBrokerClient(
+                config=AlpacaConfig(enabled=True, paper=False, api_key="PK", secret_key="SK"),
+                http_requester=_mock_http, fill_poll_attempts=0, fill_poll_delay=0.0,
+            )
+            engine = AutoTraderEngine(
+                data_fetcher=lambda s, p, i: _make_ohlcv_df(base_price=100.0, final_price=100.5 if s == "ZOMB" else 100.0),
+                macro_fetcher=lambda p, i: None,
+                price_fetcher=lambda s: 100.5 if s == "ZOMB" else 100.0,
+                state_file=state_path,
+                broker=broker,
+            )
+            engine.config = AutoTraderConfig(
+                tickers=["ZOMB", "AAPL"],
+                dry_run=False,
+                use_rsi_shield=False,
+                use_wfa_quality_filter=False,
+                require_market_open_for_buys=True,
+                use_limit_buy_protection=True,
+                limit_buy_slippage_pct=0.5,
+                use_broker_stop_loss=True,
+                use_time_stop=True,
+                time_stop_max_days=15,
+                time_stop_stagnation_band_pct=2.0,
+                portfolio_path=pf_path,
+            )
+            engine.register_models({
+                "ZOMB": _StubTrader(prob_value=0.60),
+                "AAPL": _StubTrader(prob_value=0.90),
+            })
+
+            # 1. Marché fermé -> Time-Stop vend ZOMB (en annulant son stop protecteur) mais AAPL achat bloqué
+            res1 = engine.run_single_cycle()
+            self.assertEqual(len(res1["sells"]), 1)
+            self.assertIn("Time-Stop", res1["sells"][0]["reason"])
+            self.assertEqual(len(res1["buys"]), 0)
+            self.assertFalse(any(o.get("symbol") == "AAPL" for o in posted_orders))
+
+            # 2. Marché ouvert -> AAPL acheté via ordre LIMIT protégé + Stop Broker GTC placé automatiquement
+            clock_state["is_open"] = True
+            res2 = engine.run_single_cycle()
+            self.assertEqual(len(res2["buys"]), 1)
+            buy_ord = next(o for o in posted_orders if o.get("symbol") == "AAPL" and o.get("side") == "buy")
+            self.assertEqual(buy_ord["type"], "limit")
+            self.assertAlmostEqual(float(buy_ord["limit_price"]), 100.5, places=2)
+            stop_ord = next(o for o in posted_orders if o.get("symbol") == "AAPL" and o.get("type") == "stop")
+            self.assertEqual(stop_ord["time_in_force"], "gtc")
+            pf_after = load_portfolio(filepath=pf_path)
+            self.assertTrue(bool(pf_after["positions"]["AAPL"].get("broker_stop_order_id")))
+            self.assertTrue(bool(pf_after["positions"]["AAPL"].get("opened_at")))
 
 
 if __name__ == "__main__":
